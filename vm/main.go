@@ -11,7 +11,11 @@ package main
 
 import (
 	"bufio"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -2267,6 +2271,37 @@ func native(id int, a []Value) Value {
 			out[i] = vStr(n)
 		}
 		return vArr(out)
+	// ── Phase 16 / B2 (L-04) & B3 (L-03): crypto + append_file ──
+	case 69: // sha256(s) -> lowercase hex string
+		h := sha256.Sum256([]byte(a[0].String()))
+		return vStr(hex.EncodeToString(h[:]))
+	case 70: // hmac_sha256(key, msg) -> lowercase hex string
+		mac := hmac.New(sha256.New, []byte(a[0].String()))
+		mac.Write([]byte(a[1].String()))
+		return vStr(hex.EncodeToString(mac.Sum(nil)))
+	case 71: // random_token(n) -> 2*n lowercase hex chars from CSPRNG
+		n := int(a[0].i)
+		if a[0].k == kFloat {
+			n = int(a[0].f)
+		}
+		if n <= 0 {
+			return vStr("")
+		}
+		buf := make([]byte, n)
+		if _, err := rand.Read(buf); err != nil {
+			fatal("random_token: OS CSPRNG failed: " + err.Error())
+		}
+		return vStr(hex.EncodeToString(buf))
+	case 72: // append_file(path, text) -> bool
+		path := a[0].String()
+		capFS(false, path, "append_file()")
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		if err != nil {
+			return vBool(false)
+		}
+		_, werr := f.WriteString(a[1].String())
+		cerr := f.Close()
+		return vBool(werr == nil && cerr == nil)
 
 	}
 	fatal(fmt.Sprintf("unknown native builtin: id=%d", id))

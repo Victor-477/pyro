@@ -1088,6 +1088,29 @@ public class VM {
                 string varName = a[0].ToString();
                 return Value.FromStr(Environment.GetEnvironmentVariable(varName) ?? "");
             }
+            case 69: { // sha256
+                byte[] hash = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(a[0].ToString()));
+                return Value.FromStr(Convert.ToHexString(hash).ToLowerInvariant());
+            }
+            case 70: { // hmac_sha256
+                using var h = new System.Security.Cryptography.HMACSHA256(Encoding.UTF8.GetBytes(a[0].ToString()));
+                byte[] mac = h.ComputeHash(Encoding.UTF8.GetBytes(a[1].ToString()));
+                return Value.FromStr(Convert.ToHexString(mac).ToLowerInvariant());
+            }
+            case 71: { // random_token
+                int n = (int)a[0].I;
+                if (n <= 0) return Value.FromStr("");
+                byte[] buf = System.Security.Cryptography.RandomNumberGenerator.GetBytes(n);
+                return Value.FromStr(Convert.ToHexString(buf).ToLowerInvariant());
+            }
+            case 72: { // append_file
+                try {
+                    File.AppendAllText(a[0].ToString(), a[1].ToString(), new UTF8Encoding(false));
+                    return Value.FromBool(true);
+                } catch {
+                    return Value.FromBool(false);
+                }
+            }
             default:
                 return Value.Null;
         }

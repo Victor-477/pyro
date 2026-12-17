@@ -2301,6 +2301,84 @@ static bool native_less(Value a, Value b) {
 }
 
 // ── Native Builtins ──────────────────────────────────────────
+/* ── Phase 16 / B2 (L-04): standalone FIPS 180-4 SHA-256 & RFC 4231 HMAC-SHA256 ── */
+static const uint32_t _pyro_sha256_k[64] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
+static inline uint32_t _pyro_rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+static void _pyro_sha256_transform(uint32_t st[8], const unsigned char blk[64]) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++)
+        w[i] = ((uint32_t)blk[i*4]<<24)|((uint32_t)blk[i*4+1]<<16)|((uint32_t)blk[i*4+2]<<8)|((uint32_t)blk[i*4+3]);
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = _pyro_rotr32(w[i-15],7) ^ _pyro_rotr32(w[i-15],18) ^ (w[i-15] >> 3);
+        uint32_t s1 = _pyro_rotr32(w[i-2],17) ^ _pyro_rotr32(w[i-2],19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a=st[0],b=st[1],c=st[2],d=st[3],e=st[4],f=st[5],g=st[6],h=st[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = _pyro_rotr32(e,6) ^ _pyro_rotr32(e,11) ^ _pyro_rotr32(e,25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + _pyro_sha256_k[i] + w[i];
+        uint32_t S0 = _pyro_rotr32(a,2) ^ _pyro_rotr32(a,13) ^ _pyro_rotr32(a,22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+    }
+    st[0]+=a; st[1]+=b; st[2]+=c; st[3]+=d; st[4]+=e; st[5]+=f; st[6]+=g; st[7]+=h;
+}
+static void _pyro_sha256_raw(const unsigned char* data, size_t len, unsigned char out[32]) {
+    uint32_t st[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
+    unsigned char buf[64];
+    size_t i = 0;
+    while (len - i >= 64) { _pyro_sha256_transform(st, data + i); i += 64; }
+    size_t rem = len - i;
+    memcpy(buf, data + i, rem);
+    buf[rem++] = 0x80;
+    if (rem > 56) { memset(buf + rem, 0, 64 - rem); _pyro_sha256_transform(st, buf); rem = 0; }
+    memset(buf + rem, 0, 56 - rem);
+    uint64_t bitlen = (uint64_t)len * 8ULL;
+    for (int j = 0; j < 8; j++) buf[56 + j] = (unsigned char)(bitlen >> (56 - j * 8));
+    _pyro_sha256_transform(st, buf);
+    for (int j = 0; j < 8; j++) {
+        out[j*4]   = (unsigned char)(st[j] >> 24);
+        out[j*4+1] = (unsigned char)(st[j] >> 16);
+        out[j*4+2] = (unsigned char)(st[j] >> 8);
+        out[j*4+3] = (unsigned char)(st[j]);
+    }
+}
+static void _pyro_hex_encode(const unsigned char* src, size_t n, char* dst) {
+    static const char hx[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        dst[i*2]   = hx[src[i] >> 4];
+        dst[i*2+1] = hx[src[i] & 0x0F];
+    }
+    dst[n*2] = '\0';
+}
+static void _pyro_hmac_sha256_raw(const unsigned char* key, size_t klen,
+                                  const unsigned char* msg, size_t mlen, unsigned char out[32]) {
+    unsigned char kblk[64];
+    memset(kblk, 0, 64);
+    if (klen > 64) { _pyro_sha256_raw(key, klen, kblk); } else { memcpy(kblk, key, klen); }
+    unsigned char* inner = (unsigned char*)malloc(64 + mlen);
+    for (int i = 0; i < 64; i++) inner[i] = kblk[i] ^ 0x36;
+    if (mlen > 0) memcpy(inner + 64, msg, mlen);
+    unsigned char ihash[32];
+    _pyro_sha256_raw(inner, 64 + mlen, ihash);
+    free(inner);
+    unsigned char outer[96];
+    for (int i = 0; i < 64; i++) outer[i] = kblk[i] ^ 0x5c;
+    memcpy(outer + 64, ihash, 32);
+    _pyro_sha256_raw(outer, 96, out);
+}
+
 Value native(int id, Value* a, int argc) {
     switch (id) {
         case 0: // sqrt
@@ -3296,6 +3374,72 @@ Value native(int id, Value* a, int argc) {
                                                (int64_t)strlen(g_assets[i].name)));
                 }
                 return val_array(out);
+            }
+        case 69: // sha256(s) -> lowercase hex string
+            {
+                char* s = value_to_string(a[0]);
+                unsigned char dig[32];
+                char hex[65];
+                _pyro_sha256_raw((const unsigned char*)s, strlen(s), dig);
+                free(s);
+                _pyro_hex_encode(dig, 32, hex);
+                return val_str(hex, 64);
+            }
+        case 70: // hmac_sha256(key, msg) -> lowercase hex string
+            {
+                char* k = value_to_string(a[0]);
+                char* m = value_to_string(a[1]);
+                unsigned char dig[32];
+                char hex[65];
+                _pyro_hmac_sha256_raw((const unsigned char*)k, strlen(k),
+                                      (const unsigned char*)m, strlen(m), dig);
+                free(k); free(m);
+                _pyro_hex_encode(dig, 32, hex);
+                return val_str(hex, 64);
+            }
+        case 71: // random_token(n) -> 2*n lowercase hex chars from OS CSPRNG
+            {
+                int64_t n = val_as_int(a[0]);
+                if (n <= 0) return val_str("", 0);
+                unsigned char* buf = (unsigned char*)malloc((size_t)n);
+                char* hex = (char*)malloc((size_t)n * 2 + 1);
+                if (!buf || !hex) { free(buf); free(hex); fatal("random_token: out of memory"); }
+                bool ok = false;
+#ifdef _WIN32
+                typedef unsigned char (WINAPI *RtlGenRandomFn)(void*, unsigned long);
+                HMODULE adv = LoadLibraryA("advapi32.dll");
+                if (adv) {
+                    RtlGenRandomFn rgr = (RtlGenRandomFn)GetProcAddress(adv, "SystemFunction036");
+                    if (rgr && rgr(buf, (unsigned long)n)) ok = true;
+                    FreeLibrary(adv);
+                }
+#else
+                FILE* ur = fopen("/dev/urandom", "rb");
+                if (ur) {
+                    ok = (fread(buf, 1, (size_t)n, ur) == (size_t)n);
+                    fclose(ur);
+                }
+#endif
+                if (!ok) { free(buf); free(hex); fatal("random_token: OS CSPRNG failed"); }
+                _pyro_hex_encode(buf, (size_t)n, hex);
+                Value res = val_str(hex, n * 2);
+                free(buf); free(hex);
+                return res;
+            }
+        case 72: // append_file(path, text) -> bool (UTF-8 path via pyro_fopen)
+            {
+                char* path = value_to_string(a[0]);
+                cap_fs(false, path, "append_file()");
+                char* data = value_to_string(a[1]);
+                FILE* f = pyro_fopen(path, "ab");
+                bool ok = false;
+                if (f) {
+                    size_t dlen = strlen(data);
+                    ok = (fwrite(data, 1, dlen, f) == dlen);
+                    fclose(f);
+                }
+                free(path); free(data);
+                return val_bool(ok);
             }
     }
     fatal("unknown native builtin");
