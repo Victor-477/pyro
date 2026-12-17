@@ -3441,6 +3441,21 @@ Value native(int id, Value* a, int argc) {
                 free(path); free(data);
                 return val_bool(ok);
             }
+        case 73: // typeof(v) -> string
+            {
+                const char* tn = "unknown";
+                switch (a[0].kind) {
+                    case VAL_NULL:  tn = "null"; break;
+                    case VAL_BOOL:  tn = "bool"; break;
+                    case VAL_INT:   tn = "int"; break;
+                    case VAL_FLOAT: tn = "number"; break;
+                    case VAL_STR:   tn = "string"; break;
+                    case VAL_ARRAY: tn = "array"; break;
+                    case VAL_MAP:   tn = "map"; break;
+                    case VAL_FUNC:  tn = "fn"; break;
+                }
+                return val_str(tn, (int64_t)strlen(tn));
+            }
     }
     fatal("unknown native builtin");
     return val_null();

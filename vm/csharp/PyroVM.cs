@@ -1111,6 +1111,19 @@ public class VM {
                     return Value.FromBool(false);
                 }
             }
+            case 73: { // typeof
+                return a[0].Kind switch {
+                    ValueKind.Null  => Value.FromStr("null"),
+                    ValueKind.Bool  => Value.FromStr("bool"),
+                    ValueKind.Int   => Value.FromStr("int"),
+                    ValueKind.Float => Value.FromStr("number"),
+                    ValueKind.Str   => Value.FromStr("string"),
+                    ValueKind.Array => Value.FromStr("array"),
+                    ValueKind.Map   => Value.FromStr("map"),
+                    ValueKind.Func  => Value.FromStr("fn"),
+                    _             => Value.FromStr("unknown"),
+                };
+            }
             default:
                 return Value.Null;
         }

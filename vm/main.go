@@ -2302,6 +2302,27 @@ func native(id int, a []Value) Value {
 		_, werr := f.WriteString(a[1].String())
 		cerr := f.Close()
 		return vBool(werr == nil && cerr == nil)
+	case 73: // typeof(v) -> string ("null"|"bool"|"int"|"number"|"string"|"array"|"map"|"fn")
+		switch a[0].k {
+		case kNull:
+			return vStr("null")
+		case kBool:
+			return vStr("bool")
+		case kInt:
+			return vStr("int")
+		case kFloat:
+			return vStr("number")
+		case kStr:
+			return vStr("string")
+		case kArray:
+			return vStr("array")
+		case kMap:
+			return vStr("map")
+		case kFunc:
+			return vStr("fn")
+		default:
+			return vStr("unknown")
+		}
 
 	}
 	fatal(fmt.Sprintf("unknown native builtin: id=%d", id))
