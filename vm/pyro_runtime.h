@@ -170,6 +170,9 @@ struct RcMap {
 
 // ── boundary with the host ─────────────────────────────────────
 void fatal(const char* msg);      // fail-fast abort (defined in the engine)
+typedef void (*PyroFaultHandler)(const char* msg);
+void pyro_set_fault_handler(PyroFaultHandler fn);
+void pyro_fault(const char* msg); // catchable runtime fault (#37); sandbox stays fatal()
 extern bool pyro_sandboxed;       // sandbox policy (network disabled)
 extern int    pyro_argc;          // program args (argv[0] excluded), for args()
 extern char** pyro_argv;

@@ -329,7 +329,11 @@ public class VM {
                     } else {
                         long ires;
                         try { ires = checked(a.I + b.I); }
-                        catch (OverflowException) { Fatal("[Cryo Security] Overflow: integer addition"); ires = 0; }
+                        catch (OverflowException) {
+                            string msg = "[Cryo Security] Overflow: integer addition";
+                            if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
+                            break;
+                        }
                         _stack[_sp++] = Value.FromInt(ires);
                     }
                     break;
@@ -345,7 +349,11 @@ public class VM {
                     } else {
                         long ires;
                         try { ires = checked(a.I - b.I); }
-                        catch (OverflowException) { Fatal("[Cryo Security] Overflow: integer subtraction"); ires = 0; }
+                        catch (OverflowException) {
+                            string msg = "[Cryo Security] Overflow: integer subtraction";
+                            if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
+                            break;
+                        }
                         _stack[_sp++] = Value.FromInt(ires);
                     }
                     break;
@@ -361,7 +369,11 @@ public class VM {
                     } else {
                         long ires;
                         try { ires = checked(a.I * b.I); }
-                        catch (OverflowException) { Fatal("[Cryo Security] Overflow: integer multiplication"); ires = 0; }
+                        catch (OverflowException) {
+                            string msg = "[Cryo Security] Overflow: integer multiplication";
+                            if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
+                            break;
+                        }
                         _stack[_sp++] = Value.FromInt(ires);
                     }
                     break;
@@ -373,15 +385,15 @@ public class VM {
                     if (a.Kind == ValueKind.Float || b.Kind == ValueKind.Float) {
                         double fa = (a.Kind == ValueKind.Float) ? a.F : (double)a.I;
                         double fb = (b.Kind == ValueKind.Float) ? b.F : (double)b.I;
-                        if (fb == 0.0) {
-                            string msg = "[Cryo Security] DivisionByZeroError: division by zero";
-                            if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
-                            break;
-                        }
                         _stack[_sp++] = Value.FromFloat(fa / fb);
                     } else {
                         if (b.I == 0) {
-                            string msg = "[Cryo Security] DivisionByZeroError: division by zero";
+                            string msg = "[Cryo Security] DivByZero: integer division";
+                            if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
+                            break;
+                        }
+                        if (a.I == long.MinValue && b.I == -1) {
+                            string msg = "[Cryo Security] Overflow: INT64_MIN / -1";
                             if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
                             break;
                         }
@@ -394,8 +406,12 @@ public class VM {
                     var b = _stack[--_sp];
                     var a = _stack[--_sp];
                     if (b.I == 0) {
-                        string msg = "[Cryo Security] DivByZero: integer division";
+                        string msg = "[Cryo Security] DivByZero: modulo";
                         if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
+                        break;
+                    }
+                    if (a.I == long.MinValue && b.I == -1) {
+                        _stack[_sp++] = Value.FromInt(0);
                         break;
                     }
                     _stack[_sp++] = Value.FromInt(a.I % b.I);
@@ -405,7 +421,11 @@ public class VM {
                 case 0x15: { // opNEG
                     var a = _stack[_sp - 1];
                     if (a.Kind == ValueKind.Float) _stack[_sp - 1] = Value.FromFloat(-a.F);
-                    else _stack[_sp - 1] = Value.FromInt(-a.I);
+                    else if (a.I == long.MinValue) {
+                        _sp--;
+                        string msg = "[Cryo Security] Overflow: integer negation";
+                        if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
+                    } else _stack[_sp - 1] = Value.FromInt(-a.I);
                     break;
                 }
 

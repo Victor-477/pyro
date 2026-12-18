@@ -10,7 +10,11 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <setjmp.h>
 #include "pyro_runtime.h"
+
+static jmp_buf g_fault_jmp;
+static char g_fault_msg[512];
 
 // ── Program and VM State Structures ─────────────────────────
 typedef struct {
@@ -96,6 +100,13 @@ void fatal(const char* msg) {
         print_stack_trace(current_program);
     }
     exit(1);
+}
+
+static void vm_fault_hook(const char* msg) {
+    if (hp > 0) {
+        snprintf(g_fault_msg, sizeof(g_fault_msg), "%s", msg ? msg : "runtime fault");
+        longjmp(g_fault_jmp, 1);
+    }
 }
 
 bool raise_exception(Value v) {
@@ -367,6 +378,11 @@ void run_program(Program* p) {
     Value*  globals   = NULL;
     int     nglobals  = 0;
 
+    pyro_set_fault_handler(vm_fault_hook);
+    if (setjmp(g_fault_jmp)) {
+        Value err = val_str(g_fault_msg, (int64_t)strlen(g_fault_msg));
+        if (!raise_exception(err)) fatal(g_fault_msg);
+    }
     while (1) {
         // 11.13 — the code section is untrusted input too. A malformed .pyro
         // can hold a jump past the end or an instruction whose operand runs
@@ -512,6 +528,7 @@ void run_program(Program* p) {
                     if (a.kind == VAL_FLOAT) {
                         stack[sp - 1] = val_float(-a.as.f);
                     } else {
+                        if (a.as.i == INT64_MIN) pyro_fault("[Cryo Security] Overflow: integer negation");
                         stack[sp - 1] = val_int(-a.as.i);
                     }
                 }

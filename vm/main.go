@@ -1040,43 +1040,46 @@ func lengthOf(v Value) int64 {
 	}
 }
 
-func indexGet(cont, key Value) Value {
+func indexGet(cont, key Value) (Value, string) {
 	switch cont.k {
 	case kArray:
 		idx := key.i
 		if idx < 0 || idx >= int64(len(*cont.arr)) {
-			fatal(fmt.Sprintf("[Cryo Security] IndexError: index %d out of bounds (len=%d)", idx, len(*cont.arr)))
+			return vNull(), fmt.Sprintf("[Cryo Security] IndexError: index %d out of bounds (len=%d)", idx, len(*cont.arr))
 		}
-		return (*cont.arr)[idx]
+		return (*cont.arr)[idx], ""
 	case kMap:
 		if v, ok := cont.m[keyOf(key)]; ok {
-			return v
+			return v, ""
 		}
-		return vNull()
+		return vNull(), ""
 	case kStr:
 		ch, ok := utf8CharAt(cont.s, key.i)
 		if !ok {
-			fatal("[Cryo Security] IndexError: string index out of bounds")
+			return vNull(), "[Cryo Security] IndexError: string index out of bounds"
 		}
-		return vStr(ch)
+		return vStr(ch), ""
 	default:
 		fatal("indexing a non-indexable value")
-		return vNull()
+		return vNull(), ""
 	}
 }
 
-func indexSet(cont, key, val Value) {
+func indexSet(cont, key, val Value) string {
 	switch cont.k {
 	case kArray:
 		idx := key.i
 		if idx < 0 || idx >= int64(len(*cont.arr)) {
-			fatal(fmt.Sprintf("[Cryo Security] IndexError: index %d out of bounds", idx))
+			return fmt.Sprintf("[Cryo Security] IndexError: index %d out of bounds", idx)
 		}
 		(*cont.arr)[idx] = val
+		return ""
 	case kMap:
 		cont.m[keyOf(key)] = val
+		return ""
 	default:
 		fatal("indexed assignment on a non-indexable value")
+		return ""
 	}
 }
 
@@ -1394,13 +1397,28 @@ func run(p *Program) {
 			opBAND, opBOR, opBXOR, opSHL, opSHR,
 			opEQ, opNE, opLT, opGT, opLE, opGE:
 			sp -= 2
-			stack[sp] = binOp(op, stack[sp], stack[sp+1])
+			res, errMsg := binOp(op, stack[sp], stack[sp+1])
+			if errMsg != "" {
+				if !raise(vStr(errMsg)) {
+					fatal(errMsg)
+				}
+				continue
+			}
+			stack[sp] = res
 			sp++
 		case opNEG:
 			a := stack[sp-1]
 			if a.k == kFloat {
 				stack[sp-1] = vFloat(-a.f)
 			} else {
+				if a.i == -1<<63 {
+					sp--
+					msg := "[Cryo Security] Overflow: integer negation"
+					if !raise(vStr(msg)) {
+						fatal(msg)
+					}
+					continue
+				}
 				stack[sp-1] = vInt(-a.i)
 			}
 		case opBNOT:
@@ -1563,11 +1581,23 @@ func run(p *Program) {
 			sp++
 		case opINDEX:
 			sp -= 2
-			stack[sp] = indexGet(stack[sp], stack[sp+1])
+			res, errMsg := indexGet(stack[sp], stack[sp+1])
+			if errMsg != "" {
+				if !raise(vStr(errMsg)) {
+					fatal(errMsg)
+				}
+				continue
+			}
+			stack[sp] = res
 			sp++
 		case opSETIDX:
 			sp -= 3
-			indexSet(stack[sp], stack[sp+1], stack[sp+2])
+			if errMsg := indexSet(stack[sp], stack[sp+1], stack[sp+2]); errMsg != "" {
+				if !raise(vStr(errMsg)) {
+					fatal(errMsg)
+				}
+				continue
+			}
 		case opLEN:
 			stack[sp-1] = vInt(lengthOf(stack[sp-1]))
 		case opAPPEND:
@@ -2457,115 +2487,112 @@ func native(id int, a []Value) Value {
 	return vNull()
 }
 
-func binOp(op byte, a, b Value) Value {
+func binOp(op byte, a, b Value) (Value, string) {
 	if op == opADD && (a.k == kStr || b.k == kStr) {
-		return vStr(a.String() + b.String())
+		return vStr(a.String() + b.String()), ""
 	}
 	if op == opEQ || op == opNE {
 		eq := valueEq(a, b)
 		if op == opNE {
 			eq = !eq
 		}
-		return vBool(eq)
+		return vBool(eq), ""
 	}
 	if a.k == kStr || b.k == kStr {
 		switch op {
 		case opLT:
-			return vBool(a.String() < b.String())
+			return vBool(a.String() < b.String()), ""
 		case opGT:
-			return vBool(a.String() > b.String())
+			return vBool(a.String() > b.String()), ""
 		case opLE:
-			return vBool(a.String() <= b.String())
+			return vBool(a.String() <= b.String()), ""
 		case opGE:
-			return vBool(a.String() >= b.String())
+			return vBool(a.String() >= b.String()), ""
 		}
 	}
 	if a.k == kFloat || b.k == kFloat {
 		x, y := a.asFloat(), b.asFloat()
 		switch op {
 		case opADD:
-			return vFloat(x + y)
+			return vFloat(x + y), ""
 		case opSUB:
-			return vFloat(x - y)
+			return vFloat(x - y), ""
 		case opMUL:
-			return vFloat(x * y)
+			return vFloat(x * y), ""
 		case opDIV:
-			return vFloat(x / y)
+			return vFloat(x / y), ""
 		case opMOD:
-			return vFloat(math.Mod(x, y))
+			return vFloat(math.Mod(x, y)), ""
 		case opLT:
-			return vBool(x < y)
+			return vBool(x < y), ""
 		case opGT:
-			return vBool(x > y)
+			return vBool(x > y), ""
 		case opLE:
-			return vBool(x <= y)
+			return vBool(x <= y), ""
 		case opGE:
-			return vBool(x >= y)
+			return vBool(x >= y), ""
 		}
 	}
 	x, y := a.i, b.i
 	switch op {
-	// `+ - *` abort on overflow (PYRO_RUNTIME.md: "fail-fast"), with the same
-	// message the go and c backends print. They used to wrap silently, so the
-	// same program printed a wrong number here and panicked there.
 	case opADD:
 		s := x + y
 		if (y > 0 && s < x) || (y < 0 && s > x) {
-			fatal("[Cryo Security] Overflow: integer addition")
+			return vNull(), "[Cryo Security] Overflow: integer addition"
 		}
-		return vInt(s)
+		return vInt(s), ""
 	case opSUB:
 		s := x - y
 		if (y < 0 && s < x) || (y > 0 && s > x) {
-			fatal("[Cryo Security] Overflow: integer subtraction")
+			return vNull(), "[Cryo Security] Overflow: integer subtraction"
 		}
-		return vInt(s)
+		return vInt(s), ""
 	case opMUL:
 		if x == 0 || y == 0 {
-			return vInt(0)
+			return vInt(0), ""
 		}
 		s := x * y
 		if (x == -1 && y == -1<<63) || (y == -1 && x == -1<<63) || s/y != x {
-			fatal("[Cryo Security] Overflow: integer multiplication")
+			return vNull(), "[Cryo Security] Overflow: integer multiplication"
 		}
-		return vInt(s)
+		return vInt(s), ""
 	case opDIV:
 		if y == 0 {
-			fatal("[Cryo Security] DivByZero: integer division")
+			return vNull(), "[Cryo Security] DivByZero: integer division"
 		}
 		if x == -1<<63 && y == -1 {
-			fatal("[Cryo Security] Overflow: INT64_MIN / -1")
+			return vNull(), "[Cryo Security] Overflow: INT64_MIN / -1"
 		}
-		return vInt(x / y)
+		return vInt(x / y), ""
 	case opMOD:
 		if y == 0 {
-			fatal("[Cryo Security] DivByZero: modulo")
+			return vNull(), "[Cryo Security] DivByZero: modulo"
 		}
 		if x == -1<<63 && y == -1 {
-			return vInt(0) // INT64_MIN % -1 = 0 (well-defined); only division overflows
+			return vInt(0), ""
 		}
-		return vInt(x % y)
+		return vInt(x % y), ""
 	case opBAND:
-		return vInt(x & y)
+		return vInt(x & y), ""
 	case opBOR:
-		return vInt(x | y)
+		return vInt(x | y), ""
 	case opBXOR:
-		return vInt(x ^ y)
+		return vInt(x ^ y), ""
 	case opSHL:
-		return vInt(x << uint(y))
+		return vInt(x << uint(y)), ""
 	case opSHR:
-		return vInt(x >> uint(y))
+		return vInt(x >> uint(y)), ""
 	case opLT:
-		return vBool(x < y)
+		return vBool(x < y), ""
 	case opGT:
-		return vBool(x > y)
+		return vBool(x > y), ""
 	case opLE:
-		return vBool(x <= y)
+		return vBool(x <= y), ""
 	case opGE:
-		return vBool(x >= y)
+		return vBool(x >= y), ""
 	}
 	fatal("invalid opcode in bytecode")
-	return vNull()
+	return vNull(), ""
 }
 
 func sameMap(m1, m2 map[any]Value) bool {

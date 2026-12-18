@@ -346,12 +346,22 @@ void rc_array_push(RcArray* a, Value v) {
     retain_value(v);
 }
 
+static PyroFaultHandler g_pyro_fault_handler = NULL;
+
+void pyro_set_fault_handler(PyroFaultHandler fn) {
+    g_pyro_fault_handler = fn;
+}
+
+void pyro_fault(const char* msg) {
+    if (g_pyro_fault_handler) g_pyro_fault_handler(msg);
+    fatal(msg);
+}
+
 Value rc_array_get(RcArray* a, int64_t idx) {
     if (idx < 0 || idx >= a->length) {
-        // parity with the Go VM: fail-fast (uncatchable), same message
         char err[128];
         sprintf(err, "[Cryo Security] IndexError: index %lld out of bounds (len=%lld)", (long long)idx, (long long)a->length);
-        fatal(err);
+        pyro_fault(err);
         return val_null();
     }
     return a->data[idx];
@@ -361,7 +371,7 @@ void rc_array_set(RcArray* a, int64_t idx, Value v) {
     if (idx < 0 || idx >= a->length) {
         char err[128];
         sprintf(err, "[Cryo Security] IndexError: index %lld out of bounds", (long long)idx);
-        fatal(err);
+        pyro_fault(err);
         return;
     }
     release_value(a->data[idx]);
@@ -616,8 +626,7 @@ Value index_get(Value cont, Value key) {
         int64_t idx = key.as.i;
         int64_t bp = 0, sz = 0;
         if (!pyro_utf8_char_at(cont.as.str->chars, cont.as.str->length, idx, &bp, &sz)) {
-            // parity with the Go VM: fail-fast, same message
-            fatal("[Cryo Security] IndexError: string index out of bounds");
+            pyro_fault("[Cryo Security] IndexError: string index out of bounds");
             return val_null();
         }
         return val_str(cont.as.str->chars + bp, sz);
@@ -3684,30 +3693,30 @@ Value bin_op(uint8_t op, Value a, Value b) {
         // Shared by the C VM, the C++ VM and the AOT route.
         case opADD: {
             int64_t r;
-            if (pyro_add_ovf(x, y, &r)) fatal("[Cryo Security] Overflow: integer addition");
+            if (pyro_add_ovf(x, y, &r)) pyro_fault("[Cryo Security] Overflow: integer addition");
             return val_int(r);
         }
         case opSUB: {
             int64_t r;
-            if (pyro_sub_ovf(x, y, &r)) fatal("[Cryo Security] Overflow: integer subtraction");
+            if (pyro_sub_ovf(x, y, &r)) pyro_fault("[Cryo Security] Overflow: integer subtraction");
             return val_int(r);
         }
         case opMUL: {
             int64_t r;
-            if (pyro_mul_ovf(x, y, &r)) fatal("[Cryo Security] Overflow: integer multiplication");
+            if (pyro_mul_ovf(x, y, &r)) pyro_fault("[Cryo Security] Overflow: integer multiplication");
             return val_int(r);
         }
         case opDIV:
             if (y == 0) {
-                fatal("[Cryo Security] DivByZero: integer division");
+                pyro_fault("[Cryo Security] DivByZero: integer division");
             }
             if (x == INT64_MIN && y == -1) {
-                fatal("[Cryo Security] Overflow: INT64_MIN / -1");
+                pyro_fault("[Cryo Security] Overflow: INT64_MIN / -1");
             }
             return val_int(x / y);
         case opMOD:
             if (y == 0) {
-                fatal("[Cryo Security] DivByZero: modulo");
+                pyro_fault("[Cryo Security] DivByZero: modulo");
             }
             if (x == INT64_MIN && y == -1) {
                 return val_int(0);

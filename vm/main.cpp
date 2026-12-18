@@ -136,6 +136,11 @@ static uint32_t rd_u32(const uint8_t* data, int* pos, const char* what) {
     return read_u32(data, pos);
 }
 
+struct PyroFaultEx { std::string msg; };
+static void vm_fault_hook(const char* msg) {
+    if (g_hp > 0) throw PyroFaultEx{ msg ? std::string(msg) : std::string("runtime fault") };
+}
+
 static bool raise_exception(Value v) {
     if (g_hp == 0) return false;
     Handler h = g_handlers[--g_hp];
@@ -338,7 +343,9 @@ void run_program(Program* p) {
 
     std::vector<Value> globals;
 
+    pyro_set_fault_handler(vm_fault_hook);
     while (1) {
+      try {
         if ((uint32_t)g_pc >= codelen) {
             fatal("malformed .pyro: execution ran past the end of the code");
         }
@@ -433,6 +440,7 @@ void run_program(Program* p) {
                 if (a.kind == VAL_FLOAT) {
                     g_stack[g_sp - 1] = val_float(-a.as.f);
                 } else {
+                    if (a.as.i == INT64_MIN) pyro_fault("[Cryo Security] Overflow: integer negation");
                     g_stack[g_sp - 1] = val_int(-a.as.i);
                 }
                 break;
@@ -751,6 +759,10 @@ void run_program(Program* p) {
             default:
                 fatal("invalid opcode in bytecode");
         }
+      } catch (const PyroFaultEx& ex) {
+        Value err = val_str(ex.msg.c_str(), (int64_t)ex.msg.size());
+        if (!raise_exception(err)) fatal(ex.msg.c_str());
+      }
     }
 }
 
