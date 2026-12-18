@@ -1758,6 +1758,17 @@ func goToValue(x interface{}) Value {
 		return vNull()
 	case bool:
 		return vBool(t)
+	case json.Number:
+		s := string(t)
+		if !strings.ContainsAny(s, ".eE") {
+			if iv, err := t.Int64(); err == nil {
+				return vInt(iv)
+			}
+		}
+		if fv, err := t.Float64(); err == nil {
+			return vFloat(fv)
+		}
+		return vNull()
 	case float64:
 		if t == math.Trunc(t) && !math.IsInf(t, 0) {
 			return vInt(int64(t))
@@ -1952,9 +1963,11 @@ func native(id int, a []Value) Value {
 			fatal("json_encode: " + err.Error())
 		}
 		return vStr(string(b))
-	case 23: // json_decode(s) -> dynamic value (map/array/scalar)
+	case 23: // json_decode(s) -> dynamic value (map/array/scalar), lossless int64
 		var raw interface{}
-		if err := json.Unmarshal([]byte(a[0].String()), &raw); err != nil {
+		dec := json.NewDecoder(strings.NewReader(a[0].String()))
+		dec.UseNumber()
+		if err := dec.Decode(&raw); err != nil {
 			fatal("[Cryo] json_decode: invalid JSON: " + err.Error())
 		}
 		return goToValue(raw)
