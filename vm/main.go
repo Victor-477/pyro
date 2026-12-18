@@ -33,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // HTTP client shared by http_get/http_post. Its Timeout is refreshed from
@@ -523,18 +524,162 @@ func nativeInt(v Value) int64 {
 	return int64(v.asFloat())
 }
 
-// nativePad implements pad_start/pad_end with JS padStart/padEnd semantics:
-// the pad string is repeated and truncated to fill exactly (width-len) bytes.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func utf8CharAt(s string, idx int64) (string, bool) {
+	if idx < 0 {
+		return "", false
+	}
+	if idx < int64(len(s)) {
+		ascii := true
+		for j := int64(0); j <= idx; j++ {
+			if s[j] >= utf8.RuneSelf {
+				ascii = false
+				break
+			}
+		}
+		if ascii {
+			return s[idx : idx+1], true
+		}
+	}
+	var pos int64
+	for bp := 0; bp < len(s); {
+		_, sz := utf8.DecodeRuneInString(s[bp:])
+		if pos == idx {
+			return s[bp : bp+sz], true
+		}
+		bp += sz
+		pos++
+	}
+	return "", false
+}
+
+func utf8CharSlice(s string, start, end int64) string {
+	if isASCII(s) {
+		n := int64(len(s))
+		if start < 0 {
+			start = 0
+		}
+		if end > n {
+			end = n
+		}
+		if start >= end {
+			return ""
+		}
+		return s[start:end]
+	}
+	if start < 0 {
+		start = 0
+	}
+	if end <= start {
+		return ""
+	}
+	byteStart, byteEnd := len(s), len(s)
+	var ci int64
+	for bp := 0; bp < len(s); {
+		if ci == start {
+			byteStart = bp
+		}
+		if ci == end {
+			byteEnd = bp
+			break
+		}
+		_, sz := utf8.DecodeRuneInString(s[bp:])
+		bp += sz
+		ci++
+	}
+	if byteStart >= len(s) || byteStart >= byteEnd {
+		return ""
+	}
+	return s[byteStart:byteEnd]
+}
+
+func utf8Substr(s string, start, n int64) string {
+	if isASCII(s) {
+		ln := int64(len(s))
+		if start < 0 {
+			start = 0
+		}
+		if start > ln {
+			start = ln
+		}
+		if n < 0 {
+			return s[start:]
+		}
+		end := ln
+		if n < ln-start {
+			end = start + n
+		}
+		return s[start:end]
+	}
+	if start < 0 {
+		start = 0
+	}
+	if n == 0 {
+		return ""
+	}
+	if n < 0 {
+		var ci int64
+		for bp := 0; bp < len(s); {
+			if ci == start {
+				return s[bp:]
+			}
+			_, sz := utf8.DecodeRuneInString(s[bp:])
+			bp += sz
+			ci++
+		}
+		return ""
+	}
+	byteStart, byteEnd := len(s), len(s)
+	var ci, taken int64
+	started := false
+	for bp := 0; bp < len(s); {
+		if !started && ci == start {
+			byteStart = bp
+			started = true
+		}
+		if started {
+			if taken == n {
+				byteEnd = bp
+				break
+			}
+			taken++
+		}
+		_, sz := utf8.DecodeRuneInString(s[bp:])
+		bp += sz
+		ci++
+	}
+	if !started || byteStart >= byteEnd {
+		return ""
+	}
+	return s[byteStart:byteEnd]
+}
+
+// nativePad implements pad_start/pad_end with Unicode character counting (#30).
 func nativePad(s string, width int, pad string, atStart bool) string {
-	if len(s) >= width || pad == "" {
+	cur := utf8.RuneCountInString(s)
+	if cur >= width || pad == "" {
 		return s
 	}
-	need := width - len(s)
+	need := width - cur
+	padLen := utf8.RuneCountInString(pad)
 	var b strings.Builder
-	for b.Len() < need {
+	written := 0
+	for written+padLen <= need {
 		b.WriteString(pad)
+		written += padLen
 	}
-	filler := b.String()[:need]
+	if written < need {
+		b.WriteString(utf8Substr(pad, 0, int64(need-written)))
+	}
+	filler := b.String()
 	if atStart {
 		return filler + s
 	}
@@ -884,7 +1029,7 @@ func xorDecode(code []byte) {
 func lengthOf(v Value) int64 {
 	switch v.k {
 	case kStr:
-		return int64(len(v.s))
+		return int64(utf8.RuneCountInString(v.s))
 	case kArray:
 		return int64(len(*v.arr))
 	case kMap:
@@ -909,11 +1054,11 @@ func indexGet(cont, key Value) Value {
 		}
 		return vNull()
 	case kStr:
-		idx := key.i
-		if idx < 0 || idx >= int64(len(cont.s)) {
+		ch, ok := utf8CharAt(cont.s, key.i)
+		if !ok {
 			fatal("[Cryo Security] IndexError: string index out of bounds")
 		}
-		return vStr(string(cont.s[idx]))
+		return vStr(ch)
 	default:
 		fatal("indexing a non-indexable value")
 		return vNull()
@@ -1740,24 +1885,17 @@ func native(id int, a []Value) Value {
 		return vStr(strings.TrimSpace(a[0].String()))
 	case 15: // contains
 		return vBool(strings.Contains(a[0].String(), a[1].String()))
-	case 16: // find -> index of the substring (or -1)
-		return vInt(int64(strings.Index(a[0].String(), a[1].String())))
+	case 16: // find -> character index of the substring (or -1)
+		s := a[0].String()
+		idx := strings.Index(s, a[1].String())
+		if idx < 0 {
+			return vInt(-1)
+		}
+		return vInt(int64(utf8.RuneCountInString(s[:idx])))
 	case 17: // replace(s, old, new) — all occurrences
 		return vStr(strings.ReplaceAll(a[0].String(), a[1].String(), a[2].String()))
-	case 18: // substr(s, start, n) — slice with safe bounds
-		s := a[0].String()
-		i, n := a[1].i, a[2].i
-		if i < 0 {
-			i = 0
-		}
-		if i > int64(len(s)) {
-			i = int64(len(s))
-		}
-		end := i + n
-		if n < 0 || end > int64(len(s)) {
-			end = int64(len(s))
-		}
-		return vStr(s[i:end])
+	case 18: // substr(s, start, n) — Unicode character slice with safe bounds (#30)
+		return vStr(utf8Substr(a[0].String(), a[1].i, a[2].i))
 	case 19: // split(s, sep) -> array of strings
 		parts := strings.Split(a[0].String(), a[1].String())
 		out := make([]Value, len(parts))
@@ -1927,19 +2065,7 @@ func native(id int, a []Value) Value {
 		// Polymorphic over array|string so `xs[a..b]` and `s[a..b]` can lower to
 		// the SAME call — the parser cannot know the operand's type (10.9).
 		if a[0].k == kStr {
-			s := a[0].s
-			n := int64(len(s))
-			start, end := nativeInt(a[1]), nativeInt(a[2])
-			if start < 0 {
-				start = 0
-			}
-			if end > n {
-				end = n
-			}
-			if start > end {
-				start = end
-			}
-			return vStr(s[start:end])
+			return vStr(utf8CharSlice(a[0].s, nativeInt(a[1]), nativeInt(a[2])))
 		}
 		if a[0].k != kArray {
 			fatal("slice() expects an array or a string")
@@ -2323,6 +2449,8 @@ func native(id int, a []Value) Value {
 		default:
 			return vStr("unknown")
 		}
+	case 74: // byte_len(s) -> UTF-8 byte length (#30)
+		return vInt(int64(len(a[0].String())))
 
 	}
 	fatal(fmt.Sprintf("unknown native builtin: id=%d", id))

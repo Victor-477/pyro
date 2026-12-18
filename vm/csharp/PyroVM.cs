@@ -675,13 +675,12 @@ public class VM {
                         string k = key.ToString();
                         _stack[_sp++] = cont.Map.TryGetValue(k, out var pair) ? pair.Val : Value.Null;
                     } else if (cont.Kind == ValueKind.Str) {
-                        long idx = key.I;
-                        if (idx < 0 || idx >= cont.S.Length) {
+                        if (!CharAt(cont.S, key.I, out string ch)) {
                             string msg = "[Cryo Security] IndexError: string index out of bounds";
                             if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
                             break;
                         }
-                        _stack[_sp++] = Value.FromStr(cont.S[(int)idx].ToString());
+                        _stack[_sp++] = Value.FromStr(ch);
                     } else {
                         Fatal("indexing on non-collection");
                     }
@@ -711,7 +710,7 @@ public class VM {
                 case 0x64: { // opLEN
                     var v = _stack[_sp - 1];
                     long len = v.Kind switch {
-                        ValueKind.Str => v.S.Length,
+                        ValueKind.Str => CharLen(v.S),
                         ValueKind.Array => v.Arr.Count,
                         ValueKind.Map => v.Map.Count,
                         _ => 0
@@ -873,30 +872,35 @@ public class VM {
                 string sub = a[1].ToString();
                 return Value.FromBool(s.Contains(sub));
             }
-            case 16: { // find
+            case 16: { // find -> character index (#30)
                 string s = a[0].ToString();
                 string sub = a[1].ToString();
-                return Value.FromInt(s.IndexOf(sub, StringComparison.Ordinal));
+                return Value.FromInt(CharFind(s, sub));
             }
             case 17: { // replace
                 string s = a[0].ToString();
                 string oldV = a[1].ToString();
                 string newV = a[2].ToString();
+                if (oldV.Length == 0) {
+                    var sb = new StringBuilder();
+                    foreach (var r in s.EnumerateRunes()) { sb.Append(newV); sb.Append(r.ToString()); }
+                    sb.Append(newV);
+                    return Value.FromStr(sb.ToString());
+                }
                 return Value.FromStr(s.Replace(oldV, newV));
             }
-            case 18: { // substr
-                string s = a[0].ToString();
-                int start = (int)a[1].I;
-                int len = (int)a[2].I;
-                if (start < 0 || start > s.Length || len < 0) return Value.FromStr("");
-                if (start + len > s.Length) len = s.Length - start;
-                return Value.FromStr(s.Substring(start, len));
+            case 18: { // substr -> Unicode character slice (#30)
+                return Value.FromStr(CharSubstr(a[0].ToString(), a[1].I, a[2].I));
             }
             case 19: { // split
                 string s = a[0].ToString();
                 string sep = a[1].ToString();
-                string[] parts = s.Split(new[] { sep }, StringSplitOptions.None);
                 var arr = new List<Value>();
+                if (sep.Length == 0) {
+                    foreach (var r in s.EnumerateRunes()) arr.Add(Value.FromStr(r.ToString()));
+                    return Value.FromArray(arr);
+                }
+                string[] parts = s.Split(new[] { sep }, StringSplitOptions.None);
                 foreach (var p in parts) arr.Add(Value.FromStr(p));
                 return Value.FromArray(arr);
             }
@@ -999,13 +1003,7 @@ public class VM {
                     return Value.FromArray(a[0].Arr.GetRange(start, end - start));
                 }
                 if (a[0].Kind == ValueKind.Str) {
-                    string s = a[0].S;
-                    int start = (int)a[1].I;
-                    int end = (int)a[2].I;
-                    if (start < 0) start = 0;
-                    if (end > s.Length) end = s.Length;
-                    if (start >= end) return Value.FromStr("");
-                    return Value.FromStr(s.Substring(start, end - start));
+                    return Value.FromStr(CharSlice(a[0].S, a[1].I, a[2].I));
                 }
                 return a[0];
             }
@@ -1124,17 +1122,96 @@ public class VM {
                     _             => Value.FromStr("unknown"),
                 };
             }
+            case 74: { // byte_len
+                return Value.FromInt(Encoding.UTF8.GetByteCount(a[0].ToString()));
+            }
             default:
                 return Value.Null;
         }
     }
 
+    private static bool HasSurrogate(string s) {
+        for (int i = 0; i < s.Length; i++) if (char.IsSurrogate(s[i])) return true;
+        return false;
+    }
+
+    private static long CharLen(string s) {
+        if (!HasSurrogate(s)) return s.Length;
+        long n = 0;
+        for (int i = 0; i < s.Length; i++) {
+            if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) i++;
+            n++;
+        }
+        return n;
+    }
+
+    private static bool CharAt(string s, long idx, out string ch) {
+        if (idx < 0) { ch = ""; return false; }
+        if (!HasSurrogate(s)) {
+            if (idx >= s.Length) { ch = ""; return false; }
+            ch = s[(int)idx].ToString();
+            return true;
+        }
+        long ci = 0;
+        for (int i = 0; i < s.Length; i++) {
+            int step = (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) ? 2 : 1;
+            if (ci == idx) { ch = s.Substring(i, step); return true; }
+            i += step - 1;
+            ci++;
+        }
+        ch = "";
+        return false;
+    }
+
+    private static string CharSubstr(string s, long start, long n) {
+        if (start < 0) start = 0;
+        if (n == 0) return "";
+        if (!HasSurrogate(s)) {
+            if (start >= s.Length) return "";
+            if (n < 0) return s.Substring((int)start);
+            int take = (n < s.Length - start) ? (int)n : (s.Length - (int)start);
+            return s.Substring((int)start, take);
+        }
+        int bs = s.Length, be = s.Length;
+        long ci = 0, taken = 0;
+        bool started = false;
+        for (int i = 0; i < s.Length; ) {
+            if (!started && ci == start) { bs = i; started = true; if (n < 0) { be = s.Length; break; } }
+            if (started && n > 0) {
+                if (taken == n) { be = i; break; }
+                taken++;
+            }
+            int step = (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) ? 2 : 1;
+            i += step;
+            ci++;
+        }
+        if (!started || bs >= be) return "";
+        return s.Substring(bs, be - bs);
+    }
+
+    private static string CharSlice(string s, long start, long end) {
+        if (start < 0) start = 0;
+        if (end <= start) return "";
+        return CharSubstr(s, start, end - start);
+    }
+
+    private static long CharFind(string s, string sub) {
+        int idx = s.IndexOf(sub, StringComparison.Ordinal);
+        if (idx < 0) return -1;
+        if (!HasSurrogate(s)) return idx;
+        return CharLen(s.Substring(0, idx));
+    }
+
     private static string NativePad(string s, int width, string pad, bool atStart) {
-        if (s.Length >= width || string.IsNullOrEmpty(pad)) return s;
-        int need = width - s.Length;
+        long cur = CharLen(s);
+        long padLen = CharLen(pad);
+        if (cur >= width || padLen == 0) return s;
+        long need = width - cur;
         var sb = new StringBuilder();
-        while (sb.Length < need) sb.Append(pad);
-        string filler = sb.ToString().Substring(0, need);
+        long written = 0;
+        while (written + padLen <= need) { sb.Append(pad); written += padLen; }
+        if (written < need) sb.Append(CharSubstr(pad, 0, need - written));
+        string filler = sb.ToString();
         return atStart ? (filler + s) : (s + filler);
     }
 

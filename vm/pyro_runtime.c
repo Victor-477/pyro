@@ -533,8 +533,65 @@ double value_as_float(Value v) {
     return (double)v.as.i;
 }
 
+static inline int64_t pyro_utf8_step(const char* s, int64_t len, int64_t pos) {
+    unsigned char c = (unsigned char)s[pos];
+    if (c < 0x80) return 1;
+    int64_t n = 1;
+    if      ((c & 0xE0) == 0xC0) n = 2;
+    else if ((c & 0xF0) == 0xE0) n = 3;
+    else if ((c & 0xF8) == 0xF0) n = 4;
+    if (pos + n > len) n = 1;
+    return n;
+}
+
+static int64_t pyro_utf8_char_len(const char* s, int64_t len) {
+    int64_t count = 0;
+    for (int64_t i = 0; i < len; ) {
+        i += pyro_utf8_step(s, len, i);
+        count++;
+    }
+    return count;
+}
+
+static bool pyro_utf8_char_at(const char* s, int64_t len, int64_t idx, int64_t* out_pos, int64_t* out_sz) {
+    if (idx < 0) return false;
+    if (idx < len) {
+        bool ascii = true;
+        for (int64_t j = 0; j <= idx; j++) {
+            if ((unsigned char)s[j] >= 0x80) { ascii = false; break; }
+        }
+        if (ascii) { *out_pos = idx; *out_sz = 1; return true; }
+    }
+    int64_t ci = 0;
+    for (int64_t bp = 0; bp < len; ) {
+        int64_t sz = pyro_utf8_step(s, len, bp);
+        if (ci == idx) { *out_pos = bp; *out_sz = sz; return true; }
+        bp += sz;
+        ci++;
+    }
+    return false;
+}
+
+static void pyro_utf8_substr_bounds(const char* s, int64_t len, int64_t start, int64_t n, int64_t* out_bs, int64_t* out_be) {
+    if (start < 0) start = 0;
+    if (n == 0) { *out_bs = 0; *out_be = 0; return; }
+    int64_t bs = len, be = len, ci = 0, taken = 0;
+    bool started = false;
+    for (int64_t bp = 0; bp < len; ) {
+        if (!started && ci == start) { bs = bp; started = true; if (n < 0) { be = len; break; } }
+        if (started && n > 0) {
+            if (taken == n) { be = bp; break; }
+            taken++;
+        }
+        bp += pyro_utf8_step(s, len, bp);
+        ci++;
+    }
+    if (!started || bs >= be) { *out_bs = 0; *out_be = 0; return; }
+    *out_bs = bs; *out_be = be;
+}
+
 int64_t value_length(Value v) {
-    if (v.kind == VAL_STR && v.as.str) return v.as.str->length;
+    if (v.kind == VAL_STR && v.as.str) return pyro_utf8_char_len(v.as.str->chars, v.as.str->length);
     if (v.kind == VAL_ARRAY && v.as.arr) return v.as.arr->length;
     if (v.kind == VAL_MAP && v.as.map) return v.as.map->size;
     return 0;
@@ -557,13 +614,13 @@ Value index_get(Value cont, Value key) {
     }
     if (cont.kind == VAL_STR) {
         int64_t idx = key.as.i;
-        if (idx < 0 || idx >= cont.as.str->length) {
+        int64_t bp = 0, sz = 0;
+        if (!pyro_utf8_char_at(cont.as.str->chars, cont.as.str->length, idx, &bp, &sz)) {
             // parity with the Go VM: fail-fast, same message
             fatal("[Cryo Security] IndexError: string index out of bounds");
             return val_null();
         }
-        char ch = cont.as.str->chars[idx];
-        return val_str(&ch, 1);
+        return val_str(cont.as.str->chars + bp, sz);
     }
     fatal("indexing a non-indexable value");
     return val_null();
@@ -2265,25 +2322,29 @@ static int64_t pyro_get_mono_ms(void) {
     return pyro_get_now_ms() - g_c_start_ms;
 }
 
-// native_pad: pad_start/pad_end with JS padStart/padEnd semantics — the pad
-// string is repeated and truncated to fill exactly (width-len) bytes. Caller frees.
+// native_pad: pad_start/pad_end with Unicode character counting (#30). Caller frees.
 static char* native_pad(const char* s, int width, const char* pad, bool at_start) {
     size_t sl = strlen(s), pl = strlen(pad);
-    if ((int)sl >= width || pl == 0) {
+    int64_t sc = pyro_utf8_char_len(s, (int64_t)sl);
+    int64_t pc = pyro_utf8_char_len(pad, (int64_t)pl);
+    if (sc >= width || pc == 0) {
         char* out = (char*)malloc(sl + 1);
         memcpy(out, s, sl + 1);
         return out;
     }
-    size_t need = (size_t)width - sl;
-    char* out = (char*)malloc(need + sl + 1);
-    if (at_start) {
-        for (size_t i = 0; i < need; i++) out[i] = pad[i % pl];
-        memcpy(out + need, s, sl);
-    } else {
-        memcpy(out, s, sl);
-        for (size_t i = 0; i < need; i++) out[sl + i] = pad[i % pl];
-    }
-    out[need + sl] = '\0';
+    int64_t need = (int64_t)width - sc;
+    int64_t full = need / pc;
+    int64_t rem = need % pc;
+    int64_t rem_bs = 0, rem_be = 0;
+    if (rem > 0) pyro_utf8_substr_bounds(pad, (int64_t)pl, 0, rem, &rem_bs, &rem_be);
+    size_t fill_bytes = (size_t)full * pl + (size_t)(rem_be - rem_bs);
+    char* out = (char*)malloc(fill_bytes + sl + 1);
+    size_t pos = 0;
+    if (!at_start) { memcpy(out + pos, s, sl); pos += sl; }
+    for (int64_t i = 0; i < full; i++) { memcpy(out + pos, pad, pl); pos += pl; }
+    if (rem_be > rem_bs) { memcpy(out + pos, pad + rem_bs, (size_t)(rem_be - rem_bs)); pos += (size_t)(rem_be - rem_bs); }
+    if (at_start) { memcpy(out + pos, s, sl); pos += sl; }
+    out[pos] = '\0';
     return out;
 }
 
@@ -2562,12 +2623,12 @@ Value native(int id, Value* a, int argc) {
                 free(sa); free(sb);
                 return val_bool(res);
             }
-        case 16: // find
+        case 16: // find -> character index (#30)
             {
                 char* sa = value_to_string(a[0]);
                 char* sb = value_to_string(a[1]);
                 char* loc = strstr(sa, sb);
-                int64_t idx = loc ? (int64_t)(loc - sa) : -1;
+                int64_t idx = loc ? pyro_utf8_char_len(sa, (int64_t)(loc - sa)) : -1;
                 free(sa); free(sb);
                 return val_int(idx);
             }
@@ -2580,13 +2641,16 @@ Value native(int id, Value* a, int argc) {
                 size_t new_len = strlen(new_str);
                 
                 if (old_len == 0) {
-                    size_t slen = strlen(s);
-                    size_t res_cap = (slen + 1) * new_len + slen + 1;
+                    int64_t slen = (int64_t)strlen(s);
+                    int64_t nchars = pyro_utf8_char_len(s, slen);
+                    size_t res_cap = (size_t)(nchars + 1) * new_len + (size_t)slen + 1;
                     char* res = malloc(res_cap);
                     size_t pos = 0;
-                    for (size_t i = 0; i < slen; i++) {
+                    for (int64_t i = 0; i < slen; ) {
+                        int64_t step = pyro_utf8_step(s, slen, i);
                         memcpy(res + pos, new_str, new_len); pos += new_len;
-                        res[pos++] = s[i];
+                        memcpy(res + pos, s + i, (size_t)step); pos += (size_t)step;
+                        i += step;
                     }
                     memcpy(res + pos, new_str, new_len); pos += new_len;
                     res[pos] = '\0';
@@ -2623,17 +2687,14 @@ Value native(int id, Value* a, int argc) {
                 free(s); free(old); free(new_str); free(res);
                 return rval;
             }
-        case 18: // substr
+        case 18: // substr -> Unicode character slice (#30)
             {
                 char* s = value_to_string(a[0]);
                 int64_t i = a[1].as.i;
                 int64_t n = a[2].as.i;
-                int64_t len = strlen(s);
-                if (i < 0) i = 0;
-                if (i > len) i = len;
-                int64_t end = i + n;
-                if (n < 0 || end > len) end = len;
-                Value res = val_str(s + i, end - i);
+                int64_t bs = 0, be = 0;
+                pyro_utf8_substr_bounds(s, (int64_t)strlen(s), i, n, &bs, &be);
+                Value res = val_str(s + bs, be - bs);
                 free(s);
                 return res;
             }
@@ -2869,13 +2930,12 @@ Value native(int id, Value* a, int argc) {
                 // type (10.9). Must mirror main.go case 40 exactly.
                 if (a[0].kind == VAL_STR) {
                     char* s = value_to_string(a[0]);
-                    int64_t n = (int64_t)strlen(s);
                     int64_t st = (a[1].kind == VAL_INT) ? a[1].as.i : (int64_t)value_as_float(a[1]);
                     int64_t en = (a[2].kind == VAL_INT) ? a[2].as.i : (int64_t)value_as_float(a[2]);
                     if (st < 0) st = 0;
-                    if (en > n) en = n;
-                    if (st > en) st = en;
-                    Value res = val_str(s + st, en - st);
+                    int64_t bs = 0, be = 0;
+                    if (en > st) pyro_utf8_substr_bounds(s, (int64_t)strlen(s), st, en - st, &bs, &be);
+                    Value res = val_str(s + bs, be - bs);
                     free(s);
                     return res;
                 }
@@ -3455,6 +3515,14 @@ Value native(int id, Value* a, int argc) {
                     case VAL_FUNC:  tn = "fn"; break;
                 }
                 return val_str(tn, (int64_t)strlen(tn));
+            }
+        case 74: // byte_len(s) -> UTF-8 byte length (#30)
+            {
+                if (a[0].kind == VAL_STR && a[0].as.str) return val_int(a[0].as.str->length);
+                char* s = value_to_string(a[0]);
+                int64_t n = (int64_t)strlen(s);
+                free(s);
+                return val_int(n);
             }
     }
     fatal("unknown native builtin");
