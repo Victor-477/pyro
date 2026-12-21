@@ -7,12 +7,15 @@
 // ============================================================
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace PyroVM;
 
@@ -169,6 +172,33 @@ public class VM {
     private int _pc = 0;
 
     private static readonly Random _rng = new();
+    private static long _nextSyncId = 0;
+    private static readonly ConcurrentDictionary<long, Task<(Value Res, string Err)>> _threads = new();
+    private static readonly ConcurrentDictionary<long, BlockingCollection<Value>> _chans = new();
+    private static readonly ConcurrentDictionary<long, object> _mutexes = new();
+    private static readonly ConcurrentDictionary<long, long[]> _atomics = new();
+    private static readonly object _printLock = new();
+
+    private static Value CloneValue(Value v) {
+        if (v == null) return Value.Null;
+        if (v.Kind == ValueKind.Array && v.Arr != null) {
+            var copy = new List<Value>(v.Arr.Count);
+            foreach (var item in v.Arr) copy.Add(CloneValue(item));
+            return Value.FromArray(copy);
+        }
+        if (v.Kind == ValueKind.Map && v.Map != null) {
+            var copy = new Dictionary<string, (Value Key, Value Val)>(v.Map.Count);
+            foreach (var kv in v.Map) copy[kv.Key] = (CloneValue(kv.Value.Key), CloneValue(kv.Value.Val));
+            return Value.FromMap(copy);
+        }
+        if (v.Kind == ValueKind.Func && v.Captures != null) {
+            var copy = new List<Value>(v.Captures.Count);
+            foreach (var item in v.Captures) copy.Add(CloneValue(item));
+            return Value.FromFunc(v.FnIdx, copy);
+        }
+        return v;
+    }
+
     private readonly string[] _overrideArgs;
     private readonly bool _childMode;
     private readonly TextWriter _outWriter;
@@ -180,12 +210,15 @@ public class VM {
     }
 
     public VM(Program prog, string[] overrideArgs = null, bool childMode = false,
-              TextWriter outWriter = null, StringBuilder errCapture = null) {
+              TextWriter outWriter = null, StringBuilder errCapture = null, List<Value> initGlobals = null) {
         _prog = prog;
         _overrideArgs = overrideArgs;
         _childMode = childMode;
         _outWriter = outWriter ?? Console.Out;
         _errCapture = errCapture;
+        if (initGlobals != null) {
+            foreach (var g in initGlobals) _globals.Add(CloneValue(g));
+        }
     }
 
     private void Fatal(string msg) {
@@ -663,7 +696,7 @@ public class VM {
 
                 case 0x50: { // opPRINT
                     var v = _stack[--_sp];
-                    _outWriter.WriteLine(v.ToString());
+                    lock (_printLock) { _outWriter.WriteLine(v.ToString()); }
                     break;
                 }
 
@@ -1357,6 +1390,135 @@ public class VM {
                 } finally {
                     try { File.Delete(tmp); } catch {}
                 }
+            }
+            case 81: // cpu_count
+                return Value.FromInt(Environment.ProcessorCount);
+            case 82: { // thread_spawn(fn) -> int
+                var fnVal = a[0];
+                if (fnVal.Kind != ValueKind.Func) Fatal("thread_spawn() requires a function or closure");
+                int fi = fnVal.FnIdx;
+                var initArgs = new List<Value>();
+                if (fnVal.Captures != null) {
+                    foreach (var c in fnVal.Captures) initArgs.Add(CloneValue(c));
+                }
+                var initGlobals = new List<Value>(_globals.Count);
+                foreach (var g in _globals) initGlobals.Add(CloneValue(g));
+                long hid = Interlocked.Increment(ref _nextSyncId);
+                var progRef = _prog;
+                var outRef = _outWriter;
+                var task = Task.Run(() => {
+                    var errB = new StringBuilder();
+                    try {
+                        var wvm = new VM(progRef, _overrideArgs, childMode: true, outWriter: outRef, errCapture: errB, initGlobals: initGlobals);
+                        var res = wvm.RunEntry(fi, initArgs);
+                        return (CloneValue(res), (string)null);
+                    } catch (ChildExitException) {
+                        return (Value.Null, errB.Length > 0 ? errB.ToString() : "thread failed");
+                    } catch (Exception ex) {
+                        return (Value.Null, ex.Message);
+                    }
+                });
+                _threads[hid] = task;
+                return Value.FromInt(hid);
+            }
+            case 83: { // thread_join(id) -> any
+                long hid = a[0].I;
+                if (!_threads.TryGetValue(hid, out var task)) {
+                    string msg = $"[Cryo Concurrency] invalid thread handle {hid}";
+                    if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
+                    return Value.Null;
+                }
+                var (res, err) = task.GetAwaiter().GetResult();
+                if (!string.IsNullOrEmpty(err)) {
+                    if (!RaiseException(Value.FromStr(err))) Fatal(err);
+                    return Value.Null;
+                }
+                return CloneValue(res);
+            }
+            case 84: { // chan_new(cap) -> int
+                int cap = (int)a[0].I;
+                long hid = Interlocked.Increment(ref _nextSyncId);
+                _chans[hid] = cap > 0
+                    ? new BlockingCollection<Value>(new ConcurrentQueue<Value>(), cap)
+                    : new BlockingCollection<Value>(new ConcurrentQueue<Value>());
+                return Value.FromInt(hid);
+            }
+            case 85: { // chan_send(ch, val) -> bool
+                if (!_chans.TryGetValue(a[0].I, out var ch)) return Value.FromBool(false);
+                try {
+                    ch.Add(CloneValue(a[1]));
+                    return Value.FromBool(true);
+                } catch {
+                    return Value.FromBool(false);
+                }
+            }
+            case 86: { // chan_recv(ch) -> any
+                if (!_chans.TryGetValue(a[0].I, out var ch)) return Value.Null;
+                try {
+                    return CloneValue(ch.Take());
+                } catch {
+                    return Value.Null;
+                }
+            }
+            case 87: { // chan_try_recv(ch) -> map
+                if (!_chans.TryGetValue(a[0].I, out var ch)) {
+                    return Value.FromMap(new Dictionary<string, (Value Key, Value Val)> {
+                        ["ok"] = (Value.FromStr("ok"), Value.FromBool(false)),
+                        ["value"] = (Value.FromStr("value"), Value.Null),
+                        ["closed"] = (Value.FromStr("closed"), Value.FromBool(true)),
+                    });
+                }
+                if (ch.TryTake(out var v)) {
+                    return Value.FromMap(new Dictionary<string, (Value Key, Value Val)> {
+                        ["ok"] = (Value.FromStr("ok"), Value.FromBool(true)),
+                        ["value"] = (Value.FromStr("value"), CloneValue(v)),
+                        ["closed"] = (Value.FromStr("closed"), Value.FromBool(false)),
+                    });
+                }
+                return Value.FromMap(new Dictionary<string, (Value Key, Value Val)> {
+                    ["ok"] = (Value.FromStr("ok"), Value.FromBool(false)),
+                    ["value"] = (Value.FromStr("value"), Value.Null),
+                    ["closed"] = (Value.FromStr("closed"), Value.FromBool(ch.IsCompleted)),
+                });
+            }
+            case 88: { // chan_close(ch)
+                if (_chans.TryGetValue(a[0].I, out var ch)) {
+                    try { ch.CompleteAdding(); } catch {}
+                }
+                return Value.Null;
+            }
+            case 89: { // mutex_new
+                long hid = Interlocked.Increment(ref _nextSyncId);
+                _mutexes[hid] = new object();
+                return Value.FromInt(hid);
+            }
+            case 90: { // mutex_lock
+                if (_mutexes.TryGetValue(a[0].I, out var lk)) Monitor.Enter(lk);
+                return Value.Null;
+            }
+            case 91: { // mutex_unlock
+                if (_mutexes.TryGetValue(a[0].I, out var lk)) Monitor.Exit(lk);
+                return Value.Null;
+            }
+            case 92: { // atomic_new
+                long hid = Interlocked.Increment(ref _nextSyncId);
+                _atomics[hid] = new long[] { a[0].I };
+                return Value.FromInt(hid);
+            }
+            case 93: { // atomic_load
+                return _atomics.TryGetValue(a[0].I, out var box) ? Value.FromInt(Volatile.Read(ref box[0])) : Value.FromInt(0);
+            }
+            case 94: { // atomic_store
+                if (_atomics.TryGetValue(a[0].I, out var box)) Volatile.Write(ref box[0], a[1].I);
+                return Value.Null;
+            }
+            case 95: { // atomic_add
+                return _atomics.TryGetValue(a[0].I, out var box) ? Value.FromInt(Interlocked.Add(ref box[0], a[1].I)) : Value.FromInt(0);
+            }
+            case 96: { // atomic_cas
+                if (!_atomics.TryGetValue(a[0].I, out var box)) return Value.FromBool(false);
+                long orig = Interlocked.CompareExchange(ref box[0], a[2].I, a[1].I);
+                return Value.FromBool(orig == a[1].I);
             }
             default:
                 return Value.Null;

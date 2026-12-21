@@ -3667,6 +3667,21 @@ Value native(int id, Value* a, int argc) {
                 Value out = { .kind = VAL_MAP, .as.map = m };
                 return out;
             }
+        case 81: // cpu_count() -> int
+            {
+#ifdef _WIN32
+                SYSTEM_INFO si;
+                GetSystemInfo(&si);
+                return val_int(si.dwNumberOfProcessors > 0 ? (int64_t)si.dwNumberOfProcessors : 1);
+#else
+                long n = sysconf(_SC_NPROCESSORS_ONLN);
+                return val_int(n > 0 ? (int64_t)n : 1);
+#endif
+            }
+        case 82: case 83: case 84: case 85: case 86: case 87: case 88:
+        case 89: case 90: case 91: case 92: case 93: case 94: case 95: case 96:
+            fatal("multi-threading natives (82-96) require the Go or C# Pyro VM, or --backend go");
+            return val_null();
     }
     fatal("unknown native builtin");
     return val_null();

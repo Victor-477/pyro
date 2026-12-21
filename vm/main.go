@@ -33,6 +33,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -887,12 +889,288 @@ func stackTrace() string {
 }
 
 type childExit struct{ code int64 }
+type threadPanic struct{ msg string }
 
 var (
-	childDepth  int
-	outWriter   io.Writer = os.Stdout
-	childErrBuf *strings.Builder
+	childDepth      int
+	outWriter       io.Writer = os.Stdout
+	outMu           sync.Mutex
+	activeOSThreads atomic.Int64
+	childErrBuf     *strings.Builder
 )
+
+// ── Phase 19: Real OS Multi-Threading, Channels, Mutexes & Atomics ──
+
+type vmThread struct {
+	done   chan struct{}
+	result Value
+	errMsg string
+}
+
+type vmChan struct {
+	ch     chan Value
+	mu     sync.Mutex
+	closed bool
+}
+
+var (
+	vmNextHandle atomic.Int64
+	vmSyncMu     sync.Mutex
+	vmThreads    = map[int64]*vmThread{}
+	vmChans      = map[int64]*vmChan{}
+	vmMutexes    = map[int64]*sync.Mutex{}
+	vmAtomics    = map[int64]*atomic.Int64{}
+)
+
+func cloneValue(v Value) Value {
+	switch v.k {
+	case kArray:
+		if v.arr == nil {
+			return vArr([]Value{})
+		}
+		src := *v.arr
+		dst := make([]Value, len(src))
+		for i, e := range src {
+			dst[i] = cloneValue(e)
+		}
+		return vArr(dst)
+	case kMap:
+		dst := make(map[any]Value, len(v.m))
+		for k, e := range v.m {
+			dst[k] = cloneValue(e)
+		}
+		return vMap(dst)
+	case kFunc:
+		if v.arr == nil {
+			return v
+		}
+		src := *v.arr
+		dst := make([]Value, len(src))
+		for i, e := range src {
+			dst[i] = cloneValue(e)
+		}
+		return vClosure(v.i, dst)
+	default:
+		return v
+	}
+}
+
+func spawnOSThread(p *Program, fnVal Value, parentGlobals []Value) int64 {
+	if fnVal.k != kFunc {
+		fatal("thread_spawn() requires a function or closure")
+	}
+	fi := int(fnVal.i)
+	if fi < 0 || fi >= len(p.funcs) {
+		fatal("thread_spawn(): invalid function index")
+	}
+	var initArgs []Value
+	if fnVal.arr != nil && len(*fnVal.arr) > 0 {
+		src := *fnVal.arr
+		initArgs = make([]Value, len(src))
+		for i, e := range src {
+			initArgs[i] = cloneValue(e)
+		}
+	}
+	var clonedGlobals []Value
+	if len(parentGlobals) > 0 {
+		clonedGlobals = make([]Value, len(parentGlobals))
+		for i, g := range parentGlobals {
+			clonedGlobals[i] = cloneValue(g)
+		}
+	}
+	id := vmNextHandle.Add(1)
+	th := &vmThread{done: make(chan struct{})}
+	vmSyncMu.Lock()
+	vmThreads[id] = th
+	vmSyncMu.Unlock()
+
+	activeOSThreads.Add(1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if tp, ok := r.(threadPanic); ok {
+					th.errMsg = tp.msg
+				} else {
+					th.errMsg = fmt.Sprintf("thread panic: %v", r)
+				}
+			}
+			activeOSThreads.Add(-1)
+			close(th.done)
+		}()
+		res := runEntryImpl(p, fi, initArgs, clonedGlobals, true)
+		th.result = cloneValue(res)
+	}()
+	return id
+}
+
+func joinOSThread(id int64) (Value, string) {
+	vmSyncMu.Lock()
+	th, ok := vmThreads[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return vNull(), fmt.Sprintf("[Cryo Concurrency] invalid thread handle %d", id)
+	}
+	<-th.done
+	if th.errMsg != "" {
+		return vNull(), th.errMsg
+	}
+	return cloneValue(th.result), ""
+}
+
+func chanNew(cap int64) int64 {
+	if cap < 0 {
+		cap = 0
+	}
+	id := vmNextHandle.Add(1)
+	vmSyncMu.Lock()
+	vmChans[id] = &vmChan{ch: make(chan Value, int(cap))}
+	vmSyncMu.Unlock()
+	return id
+}
+
+func chanSend(id int64, val Value) (sent bool) {
+	vmSyncMu.Lock()
+	c, ok := vmChans[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return false
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return false
+	}
+	c.mu.Unlock()
+	defer func() {
+		if recover() != nil {
+			sent = false
+		}
+	}()
+	c.ch <- cloneValue(val)
+	return true
+}
+
+func chanRecv(id int64) Value {
+	vmSyncMu.Lock()
+	c, ok := vmChans[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return vNull()
+	}
+	v, open := <-c.ch
+	if !open {
+		return vNull()
+	}
+	return cloneValue(v)
+}
+
+func chanTryRecv(id int64) Value {
+	vmSyncMu.Lock()
+	c, ok := vmChans[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return vMap(map[any]Value{"ok": vBool(false), "value": vNull(), "closed": vBool(true)})
+	}
+	select {
+	case v, open := <-c.ch:
+		if !open {
+			return vMap(map[any]Value{"ok": vBool(false), "value": vNull(), "closed": vBool(true)})
+		}
+		return vMap(map[any]Value{"ok": vBool(true), "value": cloneValue(v), "closed": vBool(false)})
+	default:
+		return vMap(map[any]Value{"ok": vBool(false), "value": vNull(), "closed": vBool(false)})
+	}
+}
+
+func chanClose(id int64) {
+	vmSyncMu.Lock()
+	c, ok := vmChans[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	if !c.closed {
+		c.closed = true
+		close(c.ch)
+	}
+	c.mu.Unlock()
+}
+
+func mutexNew() int64 {
+	id := vmNextHandle.Add(1)
+	vmSyncMu.Lock()
+	vmMutexes[id] = &sync.Mutex{}
+	vmSyncMu.Unlock()
+	return id
+}
+
+func mutexLock(id int64) {
+	vmSyncMu.Lock()
+	m, ok := vmMutexes[id]
+	vmSyncMu.Unlock()
+	if ok {
+		m.Lock()
+	}
+}
+
+func mutexUnlock(id int64) {
+	vmSyncMu.Lock()
+	m, ok := vmMutexes[id]
+	vmSyncMu.Unlock()
+	if ok {
+		m.Unlock()
+	}
+}
+
+func atomicNew(init int64) int64 {
+	id := vmNextHandle.Add(1)
+	a := &atomic.Int64{}
+	a.Store(init)
+	vmSyncMu.Lock()
+	vmAtomics[id] = a
+	vmSyncMu.Unlock()
+	return id
+}
+
+func atomicLoad(id int64) int64 {
+	vmSyncMu.Lock()
+	a, ok := vmAtomics[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return 0
+	}
+	return a.Load()
+}
+
+func atomicStore(id, val int64) {
+	vmSyncMu.Lock()
+	a, ok := vmAtomics[id]
+	vmSyncMu.Unlock()
+	if ok {
+		a.Store(val)
+	}
+}
+
+func atomicAdd(id, delta int64) int64 {
+	vmSyncMu.Lock()
+	a, ok := vmAtomics[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return 0
+	}
+	return a.Add(delta)
+}
+
+func atomicCAS(id, oldVal, newVal int64) bool {
+	vmSyncMu.Lock()
+	a, ok := vmAtomics[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return false
+	}
+	return a.CompareAndSwap(oldVal, newVal)
+}
 
 func fatal(msg string) {
 	if childDepth > 0 {
@@ -1550,10 +1828,20 @@ func growLocals(s []Value, need int, frames []frame) []Value {
 }
 
 func run(p *Program) {
-	runEntry(p, p.entryFn, nil)
+	runEntryImpl(p, p.entryFn, nil, nil, false)
 }
 
 func runEntry(p *Program, entryFn int, initArgs []Value) Value {
+	return runEntryImpl(p, entryFn, initArgs, nil, false)
+}
+
+func runEntryImpl(p *Program, entryFn int, initArgs []Value, initGlobals []Value, isWorker bool) Value {
+	abort := func(msg string) {
+		if isWorker {
+			panic(threadPanic{msg: msg})
+		}
+		fatal(msg)
+	}
 	code := p.code
 	stack := make([]Value, stackInit)
 	sp := 0
@@ -1582,12 +1870,17 @@ func runEntry(p *Program, entryFn int, initArgs []Value) Value {
 	// opSETGLOBAL so the .pyro container needs no globals count and v3 files
 	// keep loading unchanged.
 	var globals []Value
+	if len(initGlobals) > 0 {
+		globals = initGlobals
+	}
 
-	// debug state accessible by fatal() (stack trace)
-	dbgLines = p.dbg
-	dbgFuncs = p.funcs
-	dbgFrames = &frames
-	dbgPC = &pc
+	// debug state accessible by fatal() (stack trace) — only on main thread
+	if !isWorker {
+		dbgLines = p.dbg
+		dbgFuncs = p.funcs
+		dbgFrames = &frames
+		dbgPC = &pc
+	}
 
 	// exception handlers stack (try/catch) — the running task's
 	var handlers []handler
@@ -1909,16 +2202,28 @@ func runEntry(p *Program, entryFn int, initArgs []Value) Value {
 			sp++
 		case opPRINT:
 			sp--
-			fmt.Fprintln(outWriter, stack[sp].String())
+			if activeOSThreads.Load() > 0 {
+				outMu.Lock()
+				fmt.Fprintln(outWriter, stack[sp].String())
+				outMu.Unlock()
+			} else {
+				fmt.Fprintln(outWriter, stack[sp].String())
+			}
 		case opPRINTLN:
-			fmt.Fprintln(outWriter)
+			if activeOSThreads.Load() > 0 {
+				outMu.Lock()
+				fmt.Fprintln(outWriter)
+				outMu.Unlock()
+			} else {
+				fmt.Fprintln(outWriter)
+			}
 		case opASSERT:
 			sp -= 2
 			cond := stack[sp+1]
 			msg := stack[sp]
 			if !cond.truthy() {
 				if !raise(vStr("[Cryo Assert] " + msg.String())) {
-					fatal("[Cryo Assert] " + msg.String())
+					abort("[Cryo Assert] " + msg.String())
 				}
 			}
 		case opTRYPUSH:
@@ -1935,7 +2240,7 @@ func runEntry(p *Program, entryFn int, initArgs []Value) Value {
 			sp--
 			v := stack[sp]
 			if !raise(v) {
-				fatal("uncaught exception: " + v.String())
+				abort("uncaught exception: " + v.String())
 			}
 		case opCOALESCE:
 			sp -= 2
@@ -2103,6 +2408,23 @@ func runEntry(p *Program, entryFn int, initArgs []Value) Value {
 					deadlock()
 				}
 				load()
+				break
+			}
+			if nid == 82 && argc == 1 {
+				stack[sp] = vInt(spawnOSThread(p, args[0], globals))
+				sp++
+				break
+			}
+			if nid == 83 && argc == 1 {
+				res, errMsg := joinOSThread(nativeInt(args[0]))
+				if errMsg != "" {
+					if !raise(vStr(errMsg)) {
+						abort(errMsg)
+					}
+					break
+				}
+				stack[sp] = res
+				sp++
 				break
 			}
 			stack[sp] = native(nid, args)
@@ -2940,6 +3262,39 @@ func native(id int, a []Value) Value {
 		return callChildCaptured(path, fnName, fnArgs, forceSb)
 	case 80: // polyglot_exec(lang, code, input_json) -> map
 		return runPolyglotExec(a[0].String(), a[1].String(), a[2].String())
+	// ── Phase 19: OS multi-threading, channels, mutexes & atomics ──
+	case 81: // cpu_count() -> int
+		return vInt(int64(runtime.NumCPU()))
+	case 84: // chan_new(capacity) -> int
+		return vInt(chanNew(nativeInt(a[0])))
+	case 85: // chan_send(ch, val) -> bool
+		return vBool(chanSend(nativeInt(a[0]), a[1]))
+	case 86: // chan_recv(ch) -> any
+		return chanRecv(nativeInt(a[0]))
+	case 87: // chan_try_recv(ch) -> map {ok, value, closed}
+		return chanTryRecv(nativeInt(a[0]))
+	case 88: // chan_close(ch) -> null
+		chanClose(nativeInt(a[0]))
+		return vNull()
+	case 89: // mutex_new() -> int
+		return vInt(mutexNew())
+	case 90: // mutex_lock(m) -> null
+		mutexLock(nativeInt(a[0]))
+		return vNull()
+	case 91: // mutex_unlock(m) -> null
+		mutexUnlock(nativeInt(a[0]))
+		return vNull()
+	case 92: // atomic_new(init) -> int
+		return vInt(atomicNew(nativeInt(a[0])))
+	case 93: // atomic_load(a) -> int
+		return vInt(atomicLoad(nativeInt(a[0])))
+	case 94: // atomic_store(a, val) -> null
+		atomicStore(nativeInt(a[0]), nativeInt(a[1]))
+		return vNull()
+	case 95: // atomic_add(a, delta) -> int (returns new value)
+		return vInt(atomicAdd(nativeInt(a[0]), nativeInt(a[1])))
+	case 96: // atomic_cas(a, old, new) -> bool
+		return vBool(atomicCAS(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2])))
 
 	}
 	fatal(fmt.Sprintf("unknown native builtin: id=%d", id))
