@@ -819,12 +819,13 @@ type handler struct {
 // What it does NOT buy: CPU parallelism. Two compute-bound tasks take as long
 // as running them one after the other. The win is on WAITING — see sleep.
 type task struct {
-	id       int
-	stack    []Value
-	sp       int
-	frames   []frame
-	pc       int
-	handlers []handler
+	id         int
+	stack      []Value
+	sp         int
+	localsPool []Value
+	frames     []frame
+	pc         int
+	handlers   []handler
 
 	done   bool
 	result Value
@@ -1135,6 +1136,7 @@ const (
 	frameMax   = 4096  // mirrors `static Frame frames[4096]`   (main.c:57)
 	handlerMax = 4096  // mirrors `static Handler handlers[4096]` (main.c:59)
 	stackInit  = 256
+	localsInit = 512
 )
 
 // checkFrames / checkHandlers: the C VM's guards, in the C VM's shape.
@@ -1199,13 +1201,42 @@ func growStack(s []Value) []Value {
 	return out
 }
 
+func growLocals(s []Value, need int, frames []frame) []Value {
+	n := len(s)
+	if n == 0 {
+		n = localsInit
+	}
+	for n < need {
+		n *= 2
+	}
+	if n > localsMax {
+		n = localsMax
+	}
+	out := make([]Value, n)
+	copy(out, s)
+	for i := range frames {
+		b := frames[i].localsBase
+		frames[i].locals = out[b : b+len(frames[i].locals)]
+	}
+	return out
+}
+
 func run(p *Program) {
 	code := p.code
 	stack := make([]Value, stackInit)
 	sp := 0
+	// Pre-allocated flat locals pool (starts small in L1 cache, doubles on demand)
+	// eliminates per-call heap allocations during deep recursion.
+	localsPool := make([]Value, localsInit)
 
 	main := p.funcs[p.entryFn]
-	frames := []frame{{retpc: -1, locals: make([]Value, main.nlocals), fn: p.entryFn}}
+	checkLocals(0, int(main.nlocals))
+	if int(main.nlocals) > len(localsPool) {
+		localsPool = growLocals(localsPool, int(main.nlocals), nil)
+	}
+	frames := make([]frame, 1, 64)
+	frames[0] = frame{retpc: -1, locals: localsPool[0:main.nlocals], fn: p.entryFn, localsBase: 0}
+	curLocals := frames[0].locals
 	pc := int(main.entry)
 
 	// Roadmap 11.1 — module state, shared by every frame. Grown on demand by
@@ -1236,11 +1267,12 @@ func run(p *Program) {
 			sp = h.sp
 		}
 		frames = frames[:h.fp]
+		curLocals = frames[len(frames)-1].locals
 		// An exception can unwind several frames at once; without this the
 		// profile would keep charging time to a function that already returned.
 		profSet(frames[len(frames)-1].fn)
 		if h.slot != noSlot {
-			frames[len(frames)-1].locals[h.slot] = v
+			curLocals[h.slot] = v
 		}
 		pc = h.catchPC
 		return true
@@ -1254,9 +1286,12 @@ func run(p *Program) {
 	// was before concurrency existed, so a single-task program pays nothing.
 	tasks := []*task{{id: 0, awaiting: -1}}
 	cur := tasks[0]
-	save := func() { cur.stack, cur.sp, cur.frames, cur.pc, cur.handlers = stack, sp, frames, pc, handlers }
+	save := func() {
+		cur.stack, cur.sp, cur.localsPool, cur.frames, cur.pc, cur.handlers = stack, sp, localsPool, frames, pc, handlers
+	}
 	load := func() {
-		stack, sp, frames, pc, handlers = cur.stack, cur.sp, cur.frames, cur.pc, cur.handlers
+		stack, sp, localsPool, frames, pc, handlers = cur.stack, cur.sp, cur.localsPool, cur.frames, cur.pc, cur.handlers
+		curLocals = frames[len(frames)-1].locals
 		profSet(frames[len(frames)-1].fn)
 	}
 
@@ -1363,16 +1398,12 @@ func run(p *Program) {
 		case opPOP:
 			sp--
 		case opLOAD:
-			stack[sp] = frames[len(frames)-1].locals[rd16()]
+			stack[sp] = curLocals[rd16()]
 			sp++
 		case opSTORE:
-			// rd16() advances pc, so the slot is read BEFORE the pop that
-			// feeds it — writing `locals[rd16()] = stack[sp-1]; sp--` would be
-			// the same order, but spelling the pop out first keeps every site
-			// in this switch reading the same way.
 			slot := rd16()
 			sp--
-			frames[len(frames)-1].locals[slot] = stack[sp]
+			curLocals[slot] = stack[sp]
 		case opGETGLOBAL:
 			i := int(rd16())
 			if i >= len(globals) {
@@ -1445,14 +1476,23 @@ func run(p *Program) {
 			argc := int(code[pc])
 			pc++
 			fn := p.funcs[fi]
-			lbase := nextLocalsBase(frames)
-			checkLocals(lbase, int(fn.nlocals))
-			locals := make([]Value, fn.nlocals)
+			nloc := int(fn.nlocals)
+			top := &frames[len(frames)-1]
+			lbase := top.localsBase + len(top.locals)
+			checkLocals(lbase, nloc)
+			if lbase+nloc > len(localsPool) {
+				localsPool = growLocals(localsPool, lbase+nloc, frames)
+			}
+			locals := localsPool[lbase : lbase+nloc]
 			base := sp - argc
 			copy(locals, stack[base:sp])
+			if argc < nloc {
+				clear(locals[argc:nloc])
+			}
 			sp = base
 			checkFrames(len(frames))
 			frames = append(frames, frame{retpc: pc, locals: locals, fn: fi, localsBase: lbase})
+			curLocals = locals
 			profSet(fi)
 			pc = int(fn.entry)
 		case opPUSHFN:
@@ -1478,9 +1518,14 @@ func run(p *Program) {
 			}
 			fi := int(fnval.i)
 			fn := p.funcs[fi]
-			lbase := nextLocalsBase(frames)
-			checkLocals(lbase, int(fn.nlocals))
-			locals := make([]Value, fn.nlocals)
+			nloc := int(fn.nlocals)
+			top := &frames[len(frames)-1]
+			lbase := top.localsBase + len(top.locals)
+			checkLocals(lbase, nloc)
+			if lbase+nloc > len(localsPool) {
+				localsPool = growLocals(localsPool, lbase+nloc, frames)
+			}
+			locals := localsPool[lbase : lbase+nloc]
 			// captured values occupy the leading locals, then the arguments
 			ncap := 0
 			if fnval.arr != nil {
@@ -1488,9 +1533,13 @@ func run(p *Program) {
 				copy(locals, *fnval.arr)
 			}
 			copy(locals[ncap:], stack[base:sp])
+			if ncap+argc < nloc {
+				clear(locals[ncap+argc : nloc])
+			}
 			sp = base - 1 // drop the args and the fn value beneath them
 			checkFrames(len(frames))
 			frames = append(frames, frame{retpc: pc, locals: locals, fn: fi, localsBase: lbase})
+			curLocals = locals
 			profSet(fi)
 			pc = int(fn.entry)
 		case opRET:
@@ -1514,6 +1563,7 @@ func run(p *Program) {
 				load()
 				break
 			}
+			curLocals = frames[len(frames)-1].locals
 			profSet(frames[len(frames)-1].fn)
 			pc = fr.retpc
 			stack[sp] = ret
@@ -1640,19 +1690,22 @@ func run(p *Program) {
 			}
 			fi := int(fnval.i)
 			fn := p.funcs[fi]
-			locals := make([]Value, fn.nlocals)
+			ntCap := localsInit
+			if int(fn.nlocals) > ntCap {
+				ntCap = int(fn.nlocals)
+			}
+			ntPool := make([]Value, ntCap)
+			locals := ntPool[0:fn.nlocals]
 			if fnval.arr != nil {
 				copy(locals, *fnval.arr) // captured values lead the locals
 			}
 			nt := &task{
-				id: len(tasks),
-				// Its own operand stack, allocated here rather than left nil:
-				// with an index-based stack there is no append to grow one on
-				// first use, and load() would hand the interpreter a nil slice.
-				stack:    make([]Value, stackInit),
-				awaiting: -1,
-				frames:   []frame{{retpc: -1, locals: locals, fn: fi}},
-				pc:       int(fn.entry),
+				id:         len(tasks),
+				stack:      make([]Value, stackInit),
+				localsPool: ntPool,
+				awaiting:   -1,
+				frames:     []frame{{retpc: -1, locals: locals, fn: fi, localsBase: 0}},
+				pc:         int(fn.entry),
 			}
 			tasks = append(tasks, nt)
 			// The spawner keeps running: `spawn` fires work off, it does not
