@@ -11,6 +11,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -887,13 +888,21 @@ func stackTrace() string {
 
 type childExit struct{ code int64 }
 
-var childDepth int
+var (
+	childDepth  int
+	outWriter   io.Writer = os.Stdout
+	childErrBuf *strings.Builder
+)
 
 func fatal(msg string) {
 	if childDepth > 0 {
-		fmt.Fprintln(os.Stderr, "[Pyro VM] "+msg)
-		if tr := stackTrace(); tr != "" {
-			fmt.Fprintln(os.Stderr, tr)
+		if childErrBuf != nil {
+			childErrBuf.WriteString(msg)
+		} else {
+			fmt.Fprintln(os.Stderr, "[Pyro VM] "+msg)
+			if tr := stackTrace(); tr != "" {
+				fmt.Fprintln(os.Stderr, tr)
+			}
 		}
 		panic(childExit{code: 1})
 	}
@@ -906,6 +915,266 @@ func fatal(msg string) {
 		fmt.Fprintln(os.Stderr, tr)
 	}
 	os.Exit(1)
+}
+
+func makeCaptureResult(ok bool, exitCode int64, stdout, errMsg string, durMs int64, includeResult bool, res Value) Value {
+	m := map[any]Value{
+		"ok":          vBool(ok),
+		"exit_code":   vInt(exitCode),
+		"stdout":      vStr(stdout),
+		"error":       vStr(errMsg),
+		"duration_ms": vInt(durMs),
+	}
+	if includeResult {
+		m["result"] = res
+	}
+	return vMap(m)
+}
+
+func runChildCaptured(path string, childArgs []string, forceSandbox bool) Value {
+	t0 := time.Now()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return makeCaptureResult(false, 1, "", "could not read: "+err.Error(), time.Since(t0).Milliseconds(), false, vNull())
+	}
+	savedArgs := progArgs
+	savedAssets := assets
+	savedDbgLines := dbgLines
+	savedDbgFuncs := dbgFuncs
+	savedDbgFrames := dbgFrames
+	savedDbgPC := dbgPC
+	savedArtifact := artifact
+	savedSandboxed := sandboxed
+	savedDbgOn := dbgOn
+	savedOut := outWriter
+	savedErrBuf := childErrBuf
+
+	var outBuf bytes.Buffer
+	var errBuf strings.Builder
+	ok := true
+	var exitCode int64 = 0
+
+	childDepth++
+	func() {
+		defer func() {
+			childDepth--
+			progArgs = savedArgs
+			assets = savedAssets
+			dbgLines = savedDbgLines
+			dbgFuncs = savedDbgFuncs
+			dbgFrames = savedDbgFrames
+			dbgPC = savedDbgPC
+			artifact = savedArtifact
+			sandboxed = savedSandboxed
+			dbgOn = savedDbgOn
+			outWriter = savedOut
+			childErrBuf = savedErrBuf
+			if r := recover(); r != nil {
+				if ce, isCE := r.(childExit); isCE {
+					ok = false
+					exitCode = ce.code
+				} else {
+					panic(r)
+				}
+			}
+		}()
+
+		progArgs = childArgs
+		assets = map[string]string{}
+		artifact = capPolicy{}
+		sandboxed = savedSandboxed || forceSandbox
+		dbgOn = false
+		outWriter = &outBuf
+		childErrBuf = &errBuf
+		childProg := load(data)
+		runEntry(childProg, childProg.entryFn, nil)
+	}()
+
+	return makeCaptureResult(ok, exitCode, outBuf.String(), errBuf.String(), time.Since(t0).Milliseconds(), false, vNull())
+}
+
+func callChildCaptured(path string, fnName string, fnArgs []Value, forceSandbox bool) Value {
+	t0 := time.Now()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return makeCaptureResult(false, 1, "", "could not read: "+err.Error(), time.Since(t0).Milliseconds(), true, vNull())
+	}
+	savedArgs := progArgs
+	savedAssets := assets
+	savedDbgLines := dbgLines
+	savedDbgFuncs := dbgFuncs
+	savedDbgFrames := dbgFrames
+	savedDbgPC := dbgPC
+	savedArtifact := artifact
+	savedSandboxed := sandboxed
+	savedDbgOn := dbgOn
+	savedOut := outWriter
+	savedErrBuf := childErrBuf
+
+	var outBuf bytes.Buffer
+	var errBuf strings.Builder
+	ok := true
+	var exitCode int64 = 0
+	res := vNull()
+
+	childDepth++
+	func() {
+		defer func() {
+			childDepth--
+			progArgs = savedArgs
+			assets = savedAssets
+			dbgLines = savedDbgLines
+			dbgFuncs = savedDbgFuncs
+			dbgFrames = savedDbgFrames
+			dbgPC = savedDbgPC
+			artifact = savedArtifact
+			sandboxed = savedSandboxed
+			dbgOn = savedDbgOn
+			outWriter = savedOut
+			childErrBuf = savedErrBuf
+			if r := recover(); r != nil {
+				if ce, isCE := r.(childExit); isCE {
+					ok = false
+					exitCode = ce.code
+				} else {
+					panic(r)
+				}
+			}
+		}()
+
+		progArgs = nil
+		assets = map[string]string{}
+		artifact = capPolicy{}
+		sandboxed = savedSandboxed || forceSandbox
+		dbgOn = false
+		outWriter = &outBuf
+		childErrBuf = &errBuf
+		childProg := load(data)
+
+		fnIdx := -1
+		for i, f := range childProg.funcs {
+			if f.name == fnName {
+				fnIdx = i
+				break
+			}
+		}
+		if fnIdx < 0 {
+			ok = false
+			exitCode = 1
+			errBuf.WriteString("function '" + fnName + "' not found in " + path)
+			return
+		}
+		fn := childProg.funcs[fnIdx]
+		if len(fnArgs) != int(fn.nparams) {
+			ok = false
+			exitCode = 1
+			errBuf.WriteString(fmt.Sprintf("function '%s' expects %d argument(s), got %d", fnName, fn.nparams, len(fnArgs)))
+			return
+		}
+		res = runEntry(childProg, fnIdx, fnArgs)
+	}()
+
+	return makeCaptureResult(ok, exitCode, outBuf.String(), errBuf.String(), time.Since(t0).Milliseconds(), true, res)
+}
+
+func runPolyglotExec(lang, code, inputJSON string) Value {
+	t0 := time.Now()
+	l := strings.ToLower(strings.TrimSpace(lang))
+	capExec(l, "polyglot_exec()")
+
+	var ext string
+	switch l {
+	case "python", "py":
+		ext = ".py"
+	case "node", "js", "javascript":
+		ext = ".js"
+	case "go":
+		ext = ".go"
+	case "shell", "sh", "powershell", "bash":
+		if runtime.GOOS == "windows" {
+			ext = ".ps1"
+		} else {
+			ext = ".sh"
+		}
+	default:
+		return vMap(map[any]Value{
+			"ok":          vBool(false),
+			"exit_code":   vInt(1),
+			"stdout":      vStr(""),
+			"stderr":      vStr("unsupported polyglot language: " + lang + " (supported: python, node, go, shell)"),
+			"duration_ms": vInt(time.Since(t0).Milliseconds()),
+		})
+	}
+
+	tmp, err := os.CreateTemp("", "cryo_pg_*"+ext)
+	if err != nil {
+		return vMap(map[any]Value{
+			"ok":          vBool(false),
+			"exit_code":   vInt(1),
+			"stdout":      vStr(""),
+			"stderr":      vStr("failed to create temp script: " + err.Error()),
+			"duration_ms": vInt(time.Since(t0).Milliseconds()),
+		})
+	}
+	tmpPath := tmp.Name()
+	_, werr := tmp.WriteString(code)
+	cerr := tmp.Close()
+	defer os.Remove(tmpPath)
+	if werr != nil || cerr != nil {
+		return vMap(map[any]Value{
+			"ok":          vBool(false),
+			"exit_code":   vInt(1),
+			"stdout":      vStr(""),
+			"stderr":      vStr("failed to write temp script"),
+			"duration_ms": vInt(time.Since(t0).Milliseconds()),
+		})
+	}
+
+	var cmd *exec.Cmd
+	switch l {
+	case "python", "py":
+		pyBin := "python3"
+		if _, err := exec.LookPath(pyBin); err != nil {
+			pyBin = "python"
+		}
+		cmd = exec.Command(pyBin, tmpPath)
+	case "node", "js", "javascript":
+		cmd = exec.Command("node", tmpPath)
+	case "go":
+		cmd = exec.Command("go", "run", tmpPath)
+	case "shell", "sh", "powershell", "bash":
+		if runtime.GOOS == "windows" {
+			cmd = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpPath)
+		} else {
+			cmd = exec.Command("sh", tmpPath)
+		}
+	}
+
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	cmd.Stdin = strings.NewReader(inputJSON)
+	cmd.Env = append(os.Environ(), "CRYO_INPUT="+inputJSON, "PYTHONIOENCODING=utf-8")
+
+	err = cmd.Run()
+	var exitCode int64 = 0
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			exitCode = int64(ee.ExitCode())
+		} else {
+			exitCode = 1
+			if errBuf.Len() == 0 {
+				errBuf.WriteString(err.Error())
+			}
+		}
+	}
+	return vMap(map[any]Value{
+		"ok":          vBool(exitCode == 0),
+		"exit_code":   vInt(exitCode),
+		"stdout":      vStr(outBuf.String()),
+		"stderr":      vStr(errBuf.String()),
+		"duration_ms": vInt(time.Since(t0).Milliseconds()),
+	})
 }
 
 func runChildPyro(path string, childArgs []string) (rc int64) {
@@ -1279,6 +1548,10 @@ func growLocals(s []Value, need int, frames []frame) []Value {
 }
 
 func run(p *Program) {
+	runEntry(p, p.entryFn, nil)
+}
+
+func runEntry(p *Program, entryFn int, initArgs []Value) Value {
 	code := p.code
 	stack := make([]Value, stackInit)
 	sp := 0
@@ -1286,14 +1559,21 @@ func run(p *Program) {
 	// eliminates per-call heap allocations during deep recursion.
 	localsPool := make([]Value, localsInit)
 
-	main := p.funcs[p.entryFn]
+	main := p.funcs[entryFn]
 	checkLocals(0, int(main.nlocals))
 	if int(main.nlocals) > len(localsPool) {
 		localsPool = growLocals(localsPool, int(main.nlocals), nil)
 	}
 	frames := make([]frame, 1, 64)
-	frames[0] = frame{retpc: -1, locals: localsPool[0:main.nlocals], fn: p.entryFn, localsBase: 0}
+	frames[0] = frame{retpc: -1, locals: localsPool[0:main.nlocals], fn: entryFn, localsBase: 0}
 	curLocals := frames[0].locals
+	if len(initArgs) > 0 {
+		nCopy := len(initArgs)
+		if nCopy > len(curLocals) {
+			nCopy = len(curLocals)
+		}
+		copy(curLocals[:nCopy], initArgs[:nCopy])
+	}
 	pc := int(main.entry)
 
 	// Roadmap 11.1 — module state, shared by every frame. Grown on demand by
@@ -1426,7 +1706,7 @@ func run(p *Program) {
 		// the part you were looking at.
 		if dbgOn {
 			if !dbg.before(pc, frames) {
-				return
+				return vNull()
 			}
 		}
 		// 13.4 — headroom for this instruction's pushes. One unsigned compare
@@ -1439,7 +1719,7 @@ func run(p *Program) {
 		pc++
 		switch op {
 		case opHALT:
-			return
+			return vNull()
 		case opCONST:
 			stack[sp] = p.consts[rd16()]
 			sp++
@@ -1609,7 +1889,7 @@ func run(p *Program) {
 					// The main task returning ends the program, and any task
 					// still in flight is dropped — the same thing that happens
 					// to a goroutine when main returns on the go backend.
-					return
+					return ret
 				}
 				cur.done = true
 				cur.result = ret
@@ -1627,9 +1907,9 @@ func run(p *Program) {
 			sp++
 		case opPRINT:
 			sp--
-			fmt.Println(stack[sp].String())
+			fmt.Fprintln(outWriter, stack[sp].String())
 		case opPRINTLN:
-			fmt.Println()
+			fmt.Fprintln(outWriter)
 		case opASSERT:
 			sp -= 2
 			cond := stack[sp+1]
@@ -2633,6 +2913,31 @@ func native(id int, a []Value) Value {
 			}
 		}
 		return vInt(runChildPyro(path, cargs))
+	case 78: // pyro_run_capture(path, args, force_sandbox) -> map
+		path := a[0].String()
+		capFS(true, path, "pyro_run_capture()")
+		var cargs []string
+		if len(a) > 1 && a[1].k == kArray && a[1].arr != nil {
+			cargs = make([]string, len(*a[1].arr))
+			for i, v := range *a[1].arr {
+				cargs[i] = v.String()
+			}
+		}
+		forceSb := len(a) > 2 && a[2].truthy()
+		return runChildCaptured(path, cargs, forceSb)
+	case 79: // pyro_call(path, fn_name, fn_args, force_sandbox) -> map
+		path := a[0].String()
+		capFS(true, path, "pyro_call()")
+		fnName := a[1].String()
+		var fnArgs []Value
+		if len(a) > 2 && a[2].k == kArray && a[2].arr != nil {
+			fnArgs = make([]Value, len(*a[2].arr))
+			copy(fnArgs, *a[2].arr)
+		}
+		forceSb := len(a) > 3 && a[3].truthy()
+		return callChildCaptured(path, fnName, fnArgs, forceSb)
+	case 80: // polyglot_exec(lang, code, input_json) -> map
+		return runPolyglotExec(a[0].String(), a[1].String(), a[2].String())
 
 	}
 	fatal(fmt.Sprintf("unknown native builtin: id=%d", id))

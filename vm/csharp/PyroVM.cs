@@ -171,21 +171,30 @@ public class VM {
     private static readonly Random _rng = new();
     private readonly string[] _overrideArgs;
     private readonly bool _childMode;
+    private readonly TextWriter _outWriter;
+    private readonly StringBuilder _errCapture;
 
     private class ChildExitException : Exception {
         public int Code { get; }
         public ChildExitException(int code) { Code = code; }
     }
 
-    public VM(Program prog, string[] overrideArgs = null, bool childMode = false) {
+    public VM(Program prog, string[] overrideArgs = null, bool childMode = false,
+              TextWriter outWriter = null, StringBuilder errCapture = null) {
         _prog = prog;
         _overrideArgs = overrideArgs;
         _childMode = childMode;
+        _outWriter = outWriter ?? Console.Out;
+        _errCapture = errCapture;
     }
 
     private void Fatal(string msg) {
-        Console.Error.WriteLine("[Pyro VM] " + msg);
-        PrintStackTrace();
+        if (_errCapture != null) {
+            _errCapture.Append(msg);
+        } else {
+            Console.Error.WriteLine("[Pyro VM] " + msg);
+            PrintStackTrace();
+        }
         if (_childMode) throw new ChildExitException(1);
         Environment.Exit(1);
     }
@@ -251,12 +260,20 @@ public class VM {
     }
 
     public void Run() {
-        if (_prog.Funcs.Count == 0) return;
-        var mainFn = _prog.Funcs[_prog.EntryFn];
+        RunEntry(_prog.EntryFn, null);
+    }
+
+    public Value RunEntry(int entryFn, List<Value> initArgs) {
+        if (_prog.Funcs.Count == 0) return Value.Null;
+        var mainFn = _prog.Funcs[entryFn];
         for (int i = 0; i < mainFn.NLocals; i++) {
             _locals[i] = Value.Null;
         }
-        _frames[0] = new Frame { RetPC = -1, LocalsBase = 0, NLocals = mainFn.NLocals, Fn = _prog.EntryFn };
+        if (initArgs != null) {
+            int nc = Math.Min(initArgs.Count, mainFn.NLocals);
+            for (int i = 0; i < nc; i++) _locals[i] = initArgs[i];
+        }
+        _frames[0] = new Frame { RetPC = -1, LocalsBase = 0, NLocals = mainFn.NLocals, Fn = entryFn };
         _fp = 1;
         _pc = (int)mainFn.Entry;
         _hp = 0;
@@ -277,7 +294,7 @@ public class VM {
 
             switch (op) {
                 case 0x00: // opHALT
-                    return;
+                    return Value.Null;
 
                 case 0x01: { // opCONST
                     ushort idx = ReadU16(code, ref _pc);
@@ -601,7 +618,7 @@ public class VM {
                     var ret = _stack[--_sp];
                     if (_fp <= 0) Fatal("malformed .pyro: return with no frame to return to");
                     var fr = _frames[--_fp];
-                    if (fr.RetPC < 0) return;
+                    if (fr.RetPC < 0) return ret;
                     _pc = fr.RetPC;
                     _stack[_sp++] = ret;
                     break;
@@ -646,7 +663,7 @@ public class VM {
 
                 case 0x50: { // opPRINT
                     var v = _stack[--_sp];
-                    Console.WriteLine(v.ToString());
+                    _outWriter.WriteLine(v.ToString());
                     break;
                 }
 
@@ -661,7 +678,7 @@ public class VM {
                 }
 
                 case 0x52: // opPRINTLN
-                    Console.WriteLine();
+                    _outWriter.WriteLine();
                     break;
 
                 case 0x60: { // opNEWARR
@@ -1188,6 +1205,157 @@ public class VM {
                 } catch (Exception ex) {
                     Console.Error.WriteLine("[Pyro VM] run_pyro: " + ex.Message);
                     return Value.FromInt(1);
+                }
+            }
+            case 78: { // pyro_run_capture(path, args, force_sandbox) -> map
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                string path = a[0].ToString();
+                var cargs = new List<string>();
+                if (a.Length > 1 && a[1].Kind == ValueKind.Array) {
+                    foreach (var item in a[1].Arr) cargs.Add(item.ToString());
+                }
+                bool forceSb = a.Length > 2 && a[2].IsTruthy();
+                var outW = new StringWriter();
+                var errB = new StringBuilder();
+                bool ok = true;
+                long ec = 0;
+                try {
+                    byte[] raw = File.ReadAllBytes(path);
+                    var childProg = Load(raw);
+                    if (_prog.Sandboxed || forceSb) childProg.Sandboxed = true;
+                    var childVm = new VM(childProg, cargs.ToArray(), childMode: true, outWriter: outW, errCapture: errB);
+                    childVm.Run();
+                } catch (ChildExitException ce) {
+                    ok = false; ec = ce.Code;
+                } catch (Exception ex) {
+                    ok = false; ec = 1;
+                    if (errB.Length == 0) errB.Append(ex.Message);
+                }
+                sw.Stop();
+                var m = new Dictionary<string, (Value Key, Value Val)> {
+                    ["ok"] = (Value.FromStr("ok"), Value.FromBool(ok)),
+                    ["exit_code"] = (Value.FromStr("exit_code"), Value.FromInt(ec)),
+                    ["stdout"] = (Value.FromStr("stdout"), Value.FromStr(outW.ToString().Replace("\r\n", "\n"))),
+                    ["error"] = (Value.FromStr("error"), Value.FromStr(errB.ToString())),
+                    ["duration_ms"] = (Value.FromStr("duration_ms"), Value.FromInt(sw.ElapsedMilliseconds)),
+                };
+                return Value.FromMap(m);
+            }
+            case 79: { // pyro_call(path, fn_name, fn_args, force_sandbox) -> map
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                string path = a[0].ToString();
+                string fnName = a[1].ToString();
+                var fnArgs = (a.Length > 2 && a[2].Kind == ValueKind.Array) ? a[2].Arr : new List<Value>();
+                bool forceSb = a.Length > 3 && a[3].IsTruthy();
+                var outW = new StringWriter();
+                var errB = new StringBuilder();
+                bool ok = true;
+                long ec = 0;
+                Value res = Value.Null;
+                try {
+                    byte[] raw = File.ReadAllBytes(path);
+                    var childProg = Load(raw);
+                    if (_prog.Sandboxed || forceSb) childProg.Sandboxed = true;
+                    int fnIdx = -1;
+                    for (int i = 0; i < childProg.Funcs.Count; i++) {
+                        if (childProg.Funcs[i].Name == fnName) { fnIdx = i; break; }
+                    }
+                    if (fnIdx < 0) {
+                        ok = false; ec = 1;
+                        errB.Append($"function '{fnName}' not found in {path}");
+                    } else if (fnArgs.Count != childProg.Funcs[fnIdx].NParams) {
+                        ok = false; ec = 1;
+                        errB.Append($"function '{fnName}' expects {childProg.Funcs[fnIdx].NParams} argument(s), got {fnArgs.Count}");
+                    } else {
+                        var childVm = new VM(childProg, Array.Empty<string>(), childMode: true, outWriter: outW, errCapture: errB);
+                        res = childVm.RunEntry(fnIdx, fnArgs);
+                    }
+                } catch (ChildExitException ce) {
+                    ok = false; ec = ce.Code;
+                } catch (Exception ex) {
+                    ok = false; ec = 1;
+                    if (errB.Length == 0) errB.Append(ex.Message);
+                }
+                sw.Stop();
+                var m = new Dictionary<string, (Value Key, Value Val)> {
+                    ["ok"] = (Value.FromStr("ok"), Value.FromBool(ok)),
+                    ["exit_code"] = (Value.FromStr("exit_code"), Value.FromInt(ec)),
+                    ["result"] = (Value.FromStr("result"), res),
+                    ["stdout"] = (Value.FromStr("stdout"), Value.FromStr(outW.ToString().Replace("\r\n", "\n"))),
+                    ["error"] = (Value.FromStr("error"), Value.FromStr(errB.ToString())),
+                    ["duration_ms"] = (Value.FromStr("duration_ms"), Value.FromInt(sw.ElapsedMilliseconds)),
+                };
+                return Value.FromMap(m);
+            }
+            case 80: { // polyglot_exec(lang, code, input_json) -> map
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                string lang = a[0].ToString().Trim().ToLowerInvariant();
+                string codeStr = a[1].ToString();
+                string inputJson = a[2].ToString();
+                bool isWin = OperatingSystem.IsWindows();
+                string ext = lang switch {
+                    "python" or "py" => ".py",
+                    "node" or "js" or "javascript" => ".js",
+                    "go" => ".go",
+                    "shell" or "sh" or "powershell" or "bash" => isWin ? ".ps1" : ".sh",
+                    _ => ""
+                };
+                if (string.IsNullOrEmpty(ext)) {
+                    sw.Stop();
+                    return Value.FromMap(new Dictionary<string, (Value Key, Value Val)> {
+                        ["ok"] = (Value.FromStr("ok"), Value.FromBool(false)),
+                        ["exit_code"] = (Value.FromStr("exit_code"), Value.FromInt(1)),
+                        ["stdout"] = (Value.FromStr("stdout"), Value.FromStr("")),
+                        ["stderr"] = (Value.FromStr("stderr"), Value.FromStr("unsupported polyglot language: " + a[0].ToString())),
+                        ["duration_ms"] = (Value.FromStr("duration_ms"), Value.FromInt(sw.ElapsedMilliseconds)),
+                    });
+                }
+                string tmp = Path.Combine(Path.GetTempPath(), "cryo_pg_" + Guid.NewGuid().ToString("N") + ext);
+                File.WriteAllText(tmp, codeStr, new UTF8Encoding(false));
+                try {
+                    var psi = new System.Diagnostics.ProcessStartInfo {
+                        RedirectStandardInput = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                    };
+                    psi.Environment["CRYO_INPUT"] = inputJson;
+                    psi.Environment["PYTHONIOENCODING"] = "utf-8";
+                    if (ext == ".py") { psi.FileName = isWin ? "python" : "python3"; psi.ArgumentList.Add(tmp); }
+                    else if (ext == ".js") { psi.FileName = "node"; psi.ArgumentList.Add(tmp); }
+                    else if (ext == ".go") { psi.FileName = "go"; psi.ArgumentList.Add("run"); psi.ArgumentList.Add(tmp); }
+                    else if (isWin) {
+                        psi.FileName = "powershell";
+                        psi.ArgumentList.Add("-NoProfile"); psi.ArgumentList.Add("-NonInteractive");
+                        psi.ArgumentList.Add("-ExecutionPolicy"); psi.ArgumentList.Add("Bypass");
+                        psi.ArgumentList.Add("-File"); psi.ArgumentList.Add(tmp);
+                    } else { psi.FileName = "sh"; psi.ArgumentList.Add(tmp); }
+                    using var proc = System.Diagnostics.Process.Start(psi);
+                    proc.StandardInput.Write(inputJson);
+                    proc.StandardInput.Close();
+                    string sout = proc.StandardOutput.ReadToEnd();
+                    string serr = proc.StandardError.ReadToEnd();
+                    proc.WaitForExit();
+                    sw.Stop();
+                    return Value.FromMap(new Dictionary<string, (Value Key, Value Val)> {
+                        ["ok"] = (Value.FromStr("ok"), Value.FromBool(proc.ExitCode == 0)),
+                        ["exit_code"] = (Value.FromStr("exit_code"), Value.FromInt(proc.ExitCode)),
+                        ["stdout"] = (Value.FromStr("stdout"), Value.FromStr(sout)),
+                        ["stderr"] = (Value.FromStr("stderr"), Value.FromStr(serr)),
+                        ["duration_ms"] = (Value.FromStr("duration_ms"), Value.FromInt(sw.ElapsedMilliseconds)),
+                    });
+                } catch (Exception ex) {
+                    sw.Stop();
+                    return Value.FromMap(new Dictionary<string, (Value Key, Value Val)> {
+                        ["ok"] = (Value.FromStr("ok"), Value.FromBool(false)),
+                        ["exit_code"] = (Value.FromStr("exit_code"), Value.FromInt(1)),
+                        ["stdout"] = (Value.FromStr("stdout"), Value.FromStr("")),
+                        ["stderr"] = (Value.FromStr("stderr"), Value.FromStr(ex.Message)),
+                        ["duration_ms"] = (Value.FromStr("duration_ms"), Value.FromInt(sw.ElapsedMilliseconds)),
+                    });
+                } finally {
+                    try { File.Delete(tmp); } catch {}
                 }
             }
             default:

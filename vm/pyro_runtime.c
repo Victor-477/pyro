@@ -3612,6 +3612,61 @@ Value native(int id, Value* a, int argc) {
                 free(path);
                 return val_int((int64_t)rc);
             }
+        case 78: // pyro_run_capture(path, args, force_sandbox) -> map
+            {
+                char* path = value_to_string(a[0]);
+                cap_fs(true, path, "pyro_run_capture()");
+                free(path);
+                RcMap* m = rc_map_new();
+                Value k_ok = val_str("ok", 2), k_ec = val_str("exit_code", 9);
+                Value k_out = val_str("stdout", 6), k_err = val_str("error", 5), k_dur = val_str("duration_ms", 11);
+                Value v_err = val_str("pyro_run_capture() requires the Go or C# Pyro VM host", 53);
+                rc_map_set(m, k_ok, val_bool(false));
+                rc_map_set(m, k_ec, val_int(1));
+                rc_map_set(m, k_out, val_str("", 0));
+                rc_map_set(m, k_err, v_err);
+                rc_map_set(m, k_dur, val_int(0));
+                release_value(k_ok); release_value(k_ec); release_value(k_out); release_value(k_err); release_value(k_dur); release_value(v_err);
+                Value out = { .kind = VAL_MAP, .as.map = m };
+                return out;
+            }
+        case 79: // pyro_call(path, fn_name, fn_args, force_sandbox) -> map
+            {
+                char* path = value_to_string(a[0]);
+                cap_fs(true, path, "pyro_call()");
+                free(path);
+                RcMap* m = rc_map_new();
+                Value k_ok = val_str("ok", 2), k_ec = val_str("exit_code", 9), k_res = val_str("result", 6);
+                Value k_out = val_str("stdout", 6), k_err = val_str("error", 5), k_dur = val_str("duration_ms", 11);
+                Value v_err = val_str("pyro_call() requires the Go or C# Pyro VM host", 46);
+                rc_map_set(m, k_ok, val_bool(false));
+                rc_map_set(m, k_ec, val_int(1));
+                rc_map_set(m, k_res, val_null());
+                rc_map_set(m, k_out, val_str("", 0));
+                rc_map_set(m, k_err, v_err);
+                rc_map_set(m, k_dur, val_int(0));
+                release_value(k_ok); release_value(k_ec); release_value(k_res); release_value(k_out); release_value(k_err); release_value(k_dur); release_value(v_err);
+                Value out = { .kind = VAL_MAP, .as.map = m };
+                return out;
+            }
+        case 80: // polyglot_exec(lang, code, input_json) -> map
+            {
+                char* lang = value_to_string(a[0]);
+                cap_exec(lang, "polyglot_exec()");
+                free(lang);
+                RcMap* m = rc_map_new();
+                Value k_ok = val_str("ok", 2), k_ec = val_str("exit_code", 9);
+                Value k_out = val_str("stdout", 6), k_err = val_str("stderr", 6), k_dur = val_str("duration_ms", 11);
+                Value v_err = val_str("polyglot_exec() requires the Go/C# Pyro VM or go/node/python backend", 68);
+                rc_map_set(m, k_ok, val_bool(false));
+                rc_map_set(m, k_ec, val_int(1));
+                rc_map_set(m, k_out, val_str("", 0));
+                rc_map_set(m, k_err, v_err);
+                rc_map_set(m, k_dur, val_int(0));
+                release_value(k_ok); release_value(k_ec); release_value(k_out); release_value(k_err); release_value(k_dur); release_value(v_err);
+                Value out = { .kind = VAL_MAP, .as.map = m };
+                return out;
+            }
     }
     fatal("unknown native builtin");
     return val_null();
