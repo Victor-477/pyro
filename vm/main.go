@@ -1134,7 +1134,9 @@ func runPolyglotExec(lang, code, inputJSON string) Value {
 	switch l {
 	case "python", "py":
 		pyBin := "python3"
-		if _, err := exec.LookPath(pyBin); err != nil {
+		if runtime.GOOS == "windows" {
+			pyBin = "python"
+		} else if _, err := exec.LookPath(pyBin); err != nil {
 			pyBin = "python"
 		}
 		cmd = exec.Command(pyBin, tmpPath)
