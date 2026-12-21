@@ -112,6 +112,8 @@ and the AOT), and the self-hosted generator (`nativeId` in
 | | | | | 28 | `read_file` |
 | | | | | 29 | `args` |
 | | | | | 30 | `http_serve` |
+| 31–51 | stdlib math/str/coll/time/rng | 52–68 | HTTP server, FS, URL, assets | 69–74 | crypto, `append_file`, `typeof`, `byte_len` |
+| 75 | `read_bytes` | 76 | `self_exe` | 77 | `run_pyro` |
 
 Enums generate no code: each member (`Nivel_ALTO`) becomes an integer constant at
 compile time.
