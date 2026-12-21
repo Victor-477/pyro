@@ -885,7 +885,18 @@ func stackTrace() string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
+type childExit struct{ code int64 }
+
+var childDepth int
+
 func fatal(msg string) {
+	if childDepth > 0 {
+		fmt.Fprintln(os.Stderr, "[Pyro VM] "+msg)
+		if tr := stackTrace(); tr != "" {
+			fmt.Fprintln(os.Stderr, tr)
+		}
+		panic(childExit{code: 1})
+	}
 	if cpuStop != nil {
 		cpuStop()
 		cpuStop = nil
@@ -895,6 +906,52 @@ func fatal(msg string) {
 		fmt.Fprintln(os.Stderr, tr)
 	}
 	os.Exit(1)
+}
+
+func runChildPyro(path string, childArgs []string) (rc int64) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "[Pyro VM] run_pyro: could not read: "+err.Error())
+		return 1
+	}
+	savedArgs := progArgs
+	savedAssets := assets
+	savedDbgLines := dbgLines
+	savedDbgFuncs := dbgFuncs
+	savedDbgFrames := dbgFrames
+	savedDbgPC := dbgPC
+	savedArtifact := artifact
+	savedSandboxed := sandboxed
+	savedDbgOn := dbgOn
+
+	childDepth++
+	defer func() {
+		childDepth--
+		progArgs = savedArgs
+		assets = savedAssets
+		dbgLines = savedDbgLines
+		dbgFuncs = savedDbgFuncs
+		dbgFrames = savedDbgFrames
+		dbgPC = savedDbgPC
+		artifact = savedArtifact
+		sandboxed = savedSandboxed
+		dbgOn = savedDbgOn
+		if r := recover(); r != nil {
+			if ce, ok := r.(childExit); ok {
+				rc = ce.code
+			} else {
+				panic(r)
+			}
+		}
+	}()
+
+	progArgs = childArgs
+	assets = map[string]string{}
+	artifact = capPolicy{}
+	dbgOn = false
+	childProg := load(data)
+	run(childProg)
+	return 0
 }
 
 // ── loading the .pyro ───────────────────────────────────
@@ -2547,6 +2604,35 @@ func native(id int, a []Value) Value {
 		}
 	case 74: // byte_len(s) -> UTF-8 byte length (#30)
 		return vInt(int64(len(a[0].String())))
+	case 75: // read_bytes(path) -> int[] (unsigned byte values 0..255; empty on error)
+		path := a[0].String()
+		capFS(true, path, "read_bytes()")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return vArr([]Value{})
+		}
+		out := make([]Value, len(raw))
+		for i, b := range raw {
+			out[i] = vInt(int64(b))
+		}
+		return vArr(out)
+	case 76: // self_exe() -> string (absolute path of current executable)
+		exe, err := os.Executable()
+		if err != nil {
+			return vStr("")
+		}
+		return vStr(exe)
+	case 77: // run_pyro(path, args) -> int (0 on success, 1 on error)
+		path := a[0].String()
+		capFS(true, path, "run_pyro()")
+		var cargs []string
+		if len(a) > 1 && a[1].k == kArray && a[1].arr != nil {
+			cargs = make([]string, len(*a[1].arr))
+			for i, v := range *a[1].arr {
+				cargs[i] = v.String()
+			}
+		}
+		return vInt(runChildPyro(path, cargs))
 
 	}
 	fatal(fmt.Sprintf("unknown native builtin: id=%d", id))

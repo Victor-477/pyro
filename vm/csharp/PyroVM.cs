@@ -169,14 +169,24 @@ public class VM {
     private int _pc = 0;
 
     private static readonly Random _rng = new();
+    private readonly string[] _overrideArgs;
+    private readonly bool _childMode;
 
-    public VM(Program prog) {
+    private class ChildExitException : Exception {
+        public int Code { get; }
+        public ChildExitException(int code) { Code = code; }
+    }
+
+    public VM(Program prog, string[] overrideArgs = null, bool childMode = false) {
         _prog = prog;
+        _overrideArgs = overrideArgs;
+        _childMode = childMode;
     }
 
     private void Fatal(string msg) {
         Console.Error.WriteLine("[Pyro VM] " + msg);
         PrintStackTrace();
+        if (_childMode) throw new ChildExitException(1);
         Environment.Exit(1);
     }
 
@@ -949,6 +959,10 @@ public class VM {
             }
             case 29: { // args
                 var arr = new List<Value>();
+                if (_overrideArgs != null) {
+                    foreach (var s in _overrideArgs) arr.Add(Value.FromStr(s));
+                    return Value.FromArray(arr);
+                }
                 string[] cliArgs = Environment.GetCommandLineArgs();
                 for (int i = EntryPoint.ArgsStartIdx; i < cliArgs.Length; i++) arr.Add(Value.FromStr(cliArgs[i]));
                 return Value.FromArray(arr);
@@ -1144,6 +1158,37 @@ public class VM {
             }
             case 74: { // byte_len
                 return Value.FromInt(Encoding.UTF8.GetByteCount(a[0].ToString()));
+            }
+            case 75: { // read_bytes
+                string path = a[0].ToString();
+                var arr = new List<Value>();
+                try {
+                    byte[] raw = File.ReadAllBytes(path);
+                    for (int i = 0; i < raw.Length; i++) arr.Add(Value.FromInt(raw[i]));
+                } catch {}
+                return Value.FromArray(arr);
+            }
+            case 76: { // self_exe
+                return Value.FromStr(Environment.ProcessPath ?? "");
+            }
+            case 77: { // run_pyro
+                string path = a[0].ToString();
+                var cargs = new List<string>();
+                if (a.Length > 1 && a[1].Kind == ValueKind.Array) {
+                    foreach (var item in a[1].Arr) cargs.Add(item.ToString());
+                }
+                try {
+                    byte[] raw = File.ReadAllBytes(path);
+                    var childProg = Load(raw);
+                    var childVm = new VM(childProg, cargs.ToArray(), childMode: true);
+                    childVm.Run();
+                    return Value.FromInt(0);
+                } catch (ChildExitException ce) {
+                    return Value.FromInt(ce.Code);
+                } catch (Exception ex) {
+                    Console.Error.WriteLine("[Pyro VM] run_pyro: " + ex.Message);
+                    return Value.FromInt(1);
+                }
             }
             default:
                 return Value.Null;

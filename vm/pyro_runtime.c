@@ -347,9 +347,14 @@ void rc_array_push(RcArray* a, Value v) {
 }
 
 static PyroFaultHandler g_pyro_fault_handler = NULL;
+static PyroRunHook g_run_hook = NULL;
 
 void pyro_set_fault_handler(PyroFaultHandler fn) {
     g_pyro_fault_handler = fn;
+}
+
+void pyro_set_run_hook(PyroRunHook fn) {
+    g_run_hook = fn;
 }
 
 void pyro_fault(const char* msg) {
@@ -3532,6 +3537,80 @@ Value native(int id, Value* a, int argc) {
                 int64_t n = (int64_t)strlen(s);
                 free(s);
                 return val_int(n);
+            }
+        case 75: // read_bytes(path) -> int[] (0..255; empty on error)
+            {
+                char* path = value_to_string(a[0]);
+                cap_fs(true, path, "read_bytes()");
+                RcArray* arr = rc_array_new();
+                FILE* f = pyro_fopen(path, "rb");
+                if (f) {
+                    fseek(f, 0, SEEK_END);
+                    long sz = ftell(f);
+                    fseek(f, 0, SEEK_SET);
+                    if (sz > 0) {
+                        unsigned char* buf = (unsigned char*)malloc((size_t)sz);
+                        if (buf) {
+                            size_t nr = fread(buf, 1, (size_t)sz, f);
+                            for (size_t i = 0; i < nr; i++) {
+                                Value bv = val_int((int64_t)buf[i]);
+                                rc_array_push(arr, bv);
+                            }
+                            free(buf);
+                        }
+                    }
+                    fclose(f);
+                }
+                free(path);
+                Value out = { .kind = VAL_ARRAY, .as.arr = arr };
+                return out;
+            }
+        case 76: // self_exe() -> string
+            {
+#ifdef _WIN32
+                wchar_t wbuf[4096];
+                DWORD n = GetModuleFileNameW(NULL, wbuf, 4096);
+                if (n == 0 || n >= 4096) return val_str("", 0);
+                int ulen = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)n, NULL, 0, NULL, NULL);
+                if (ulen <= 0) return val_str("", 0);
+                char* ubuf = (char*)malloc((size_t)ulen + 1);
+                if (!ubuf) return val_str("", 0);
+                WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)n, ubuf, ulen, NULL, NULL);
+                ubuf[ulen] = '\0';
+                Value res = val_str(ubuf, (int64_t)ulen);
+                free(ubuf);
+                return res;
+#else
+                char buf[4096];
+                ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+                if (n <= 0) return val_str("", 0);
+                buf[n] = '\0';
+                return val_str(buf, (int64_t)n);
+#endif
+            }
+        case 77: // run_pyro(path, args) -> int
+            {
+                char* path = value_to_string(a[0]);
+                cap_fs(true, path, "run_pyro()");
+                int rc = 1;
+                if (g_run_hook) {
+                    int c_argc = 0;
+                    char** c_argv = NULL;
+                    if (a[1].kind == VAL_ARRAY && a[1].as.arr && a[1].as.arr->length > 0) {
+                        c_argc = (int)a[1].as.arr->length;
+                        c_argv = (char**)malloc(sizeof(char*) * (size_t)c_argc);
+                        for (int i = 0; i < c_argc; i++) {
+                            c_argv[i] = value_to_string(a[1].as.arr->data[i]);
+                        }
+                    }
+                    rc = g_run_hook(path, c_argc, c_argv);
+                    for (int i = 0; i < c_argc; i++) free(c_argv[i]);
+                    free(c_argv);
+                } else {
+                    fprintf(stderr, "[Pyro VM] run_pyro() is only supported inside the Pyro VM\n");
+                }
+                free(path);
+                return val_int((int64_t)rc);
             }
     }
     fatal("unknown native builtin");

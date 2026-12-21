@@ -173,6 +173,8 @@ void fatal(const char* msg);      // fail-fast abort (defined in the engine)
 typedef void (*PyroFaultHandler)(const char* msg);
 void pyro_set_fault_handler(PyroFaultHandler fn);
 void pyro_fault(const char* msg); // catchable runtime fault (#37); sandbox stays fatal()
+typedef int (*PyroRunHook)(const char* path, int argc, char** argv);
+void pyro_set_run_hook(PyroRunHook fn);
 extern bool pyro_sandboxed;       // sandbox policy (network disabled)
 extern int    pyro_argc;          // program args (argv[0] excluded), for args()
 extern char** pyro_argv;
