@@ -128,6 +128,8 @@ and the AOT), and the self-hosted generator (`nativeId` in
 | 111 | `surf_set` | 112 | `surf_get` | 113 | `surf_rect` |
 | 114 | `surf_line` | 115 | `surf_circle` | 116 | `surf_tri` |
 | 117 | `surf_blit` | 118 | `surf_save_bmp` | 119 | `surf_free` |
+| 120 | `sha512` | 121 | `pbkdf2_sha256` | 122 | `aes_gcm_encrypt` |
+| 123 | `aes_gcm_decrypt` | 124 | `base64url_encode` | 125 | `base64url_decode` |
 
 Enums generate no code: each member (`Nivel_ALTO`) becomes an integer constant at
 compile time.
