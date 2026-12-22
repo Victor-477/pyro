@@ -176,8 +176,42 @@ public class VM {
     private static readonly ConcurrentDictionary<long, Task<(Value Res, string Err)>> _threads = new();
     private static readonly ConcurrentDictionary<long, BlockingCollection<Value>> _chans = new();
     private static readonly ConcurrentDictionary<long, object> _mutexes = new();
+    private sealed class VmSurface {
+        public readonly int W, H;
+        public readonly uint[] Pix;
+        public readonly float[] ZBuf;
+        public VmSurface(int w, int h) {
+            W = w < 1 ? 1 : w;
+            H = h < 1 ? 1 : h;
+            int n = W * H;
+            Pix = new uint[n];
+            ZBuf = new float[n];
+            Array.Fill(ZBuf, float.PositiveInfinity);
+        }
+    }
+
     private static readonly ConcurrentDictionary<long, long[]> _atomics = new();
+    private static readonly ConcurrentDictionary<long, double[]> _fbufs = new();
+    private static readonly ConcurrentDictionary<long, VmSurface> _surfs = new();
+    private static readonly System.Diagnostics.Stopwatch _monoSw = System.Diagnostics.Stopwatch.StartNew();
     private static readonly object _printLock = new();
+
+    private static double AsDbl(Value v) => v.Kind == ValueKind.Float ? v.F : (double)v.I;
+
+    private static uint BlendARGB(uint dst, uint src) {
+        uint sa = (src >> 24) & 0xFF;
+        if (sa == 255) return src;
+        if (sa == 0) return dst;
+        uint inv = 255 - sa;
+        uint sr = (src >> 16) & 0xFF, sg = (src >> 8) & 0xFF, sb = src & 0xFF;
+        uint dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF, db = dst & 0xFF, da = (dst >> 24) & 0xFF;
+        uint orr = (sr * sa + dr * inv + 127) / 255;
+        uint og = (sg * sa + dg * inv + 127) / 255;
+        uint ob = (sb * sa + db * inv + 127) / 255;
+        uint oa = sa + (da * inv + 127) / 255;
+        if (oa > 255) oa = 255;
+        return (oa << 24) | (orr << 16) | (og << 8) | ob;
+    }
 
     private static Value CloneValue(Value v) {
         if (v == null) return Value.Null;
@@ -1520,6 +1554,203 @@ public class VM {
                 long orig = Interlocked.CompareExchange(ref box[0], a[2].I, a[1].I);
                 return Value.FromBool(orig == a[1].I);
             }
+            case 97: return Value.FromFloat(Math.Sin(AsDbl(a[0])));
+            case 98: return Value.FromFloat(Math.Cos(AsDbl(a[0])));
+            case 99: return Value.FromFloat(Math.Tan(AsDbl(a[0])));
+            case 100: return Value.FromFloat(Math.Atan2(AsDbl(a[0]), AsDbl(a[1])));
+            case 101: return Value.FromFloat(Math.Exp(AsDbl(a[0])));
+            case 102: return Value.FromFloat(Math.Log(AsDbl(a[0])));
+            case 103: return Value.FromInt((long)(_monoSw.ElapsedTicks * 1_000_000L / System.Diagnostics.Stopwatch.Frequency));
+            case 104: { // fbuf_new
+                long n = a[0].I < 0 ? 0 : a[0].I;
+                if (n > 16777216) Fatal($"[Cryo Security] ResourceLimit: fbuf_new({n}) exceeds max elements (16777216)");
+                long hid = Interlocked.Increment(ref _nextSyncId);
+                _fbufs[hid] = new double[n];
+                return Value.FromInt(hid);
+            }
+            case 105: { // fbuf_get
+                if (_fbufs.TryGetValue(a[0].I, out var fbg) && a[1].I >= 0 && a[1].I < fbg.Length)
+                    return Value.FromFloat(fbg[a[1].I]);
+                return Value.FromFloat(0.0);
+            }
+            case 106: { // fbuf_set
+                if (_fbufs.TryGetValue(a[0].I, out var fbs) && a[1].I >= 0 && a[1].I < fbs.Length)
+                    fbs[a[1].I] = AsDbl(a[2]);
+                return Value.Null;
+            }
+            case 107: return Value.FromInt(_fbufs.TryGetValue(a[0].I, out var fbl) ? fbl.Length : 0);
+            case 108: { _fbufs.TryRemove(a[0].I, out _); return Value.Null; }
+            case 109: { // surf_new
+                long sw = a[0].I < 1 ? 1 : a[0].I, sh = a[1].I < 1 ? 1 : a[1].I;
+                if (sw > 8192 || sh > 8192 || sw * sh > 16777216)
+                    Fatal($"[Cryo Security] ResourceLimit: surf_new({sw}, {sh}) exceeds safe limit (8192x8192 / 16777216 px)");
+                long hid = Interlocked.Increment(ref _nextSyncId);
+                _surfs[hid] = new VmSurface((int)sw, (int)sh);
+                return Value.FromInt(hid);
+            }
+            case 110: { // surf_clear
+                if (_surfs.TryGetValue(a[0].I, out var s)) {
+                    Array.Fill(s.Pix, unchecked((uint)a[1].I));
+                    Array.Fill(s.ZBuf, float.PositiveInfinity);
+                }
+                return Value.Null;
+            }
+            case 111: { // surf_set
+                if (_surfs.TryGetValue(a[0].I, out var s)) {
+                    int x = (int)a[1].I, y = (int)a[2].I;
+                    if (x >= 0 && y >= 0 && x < s.W && y < s.H) {
+                        int idx = y * s.W + x;
+                        s.Pix[idx] = BlendARGB(s.Pix[idx], unchecked((uint)a[3].I));
+                    }
+                }
+                return Value.Null;
+            }
+            case 112: { // surf_get
+                if (_surfs.TryGetValue(a[0].I, out var s)) {
+                    int x = (int)a[1].I, y = (int)a[2].I;
+                    if (x >= 0 && y >= 0 && x < s.W && y < s.H) return Value.FromInt(s.Pix[y * s.W + x]);
+                }
+                return Value.FromInt(0);
+            }
+            case 113: { // surf_rect
+                if (_surfs.TryGetValue(a[0].I, out var s)) {
+                    int x0 = Math.Max(0, (int)a[1].I), y0 = Math.Max(0, (int)a[2].I);
+                    int x1 = Math.Min(s.W, (int)(a[1].I + a[3].I)), y1 = Math.Min(s.H, (int)(a[2].I + a[4].I));
+                    uint col = unchecked((uint)a[5].I);
+                    uint sa = (col >> 24) & 0xFF;
+                    if (sa > 0 && x0 < x1 && y0 < y1) {
+                        for (int py = y0; py < y1; py++) {
+                            int b = py * s.W;
+                            if (sa == 255) { for (int px = x0; px < x1; px++) s.Pix[b + px] = col; }
+                            else { for (int px = x0; px < x1; px++) s.Pix[b + px] = BlendARGB(s.Pix[b + px], col); }
+                        }
+                    }
+                }
+                return Value.Null;
+            }
+            case 114: { // surf_line
+                if (_surfs.TryGetValue(a[0].I, out var s)) {
+                    long x0 = a[1].I, y0 = a[2].I, x1 = a[3].I, y1 = a[4].I;
+                    uint col = unchecked((uint)a[5].I);
+                    long dx = Math.Abs(x1 - x0), dy = Math.Abs(y1 - y0);
+                    long sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, err = dx - dy;
+                    long x = x0, y = y0;
+                    while (true) {
+                        if (x >= 0 && y >= 0 && x < s.W && y < s.H) {
+                            int idx = (int)(y * s.W + x);
+                            s.Pix[idx] = BlendARGB(s.Pix[idx], col);
+                        }
+                        if (x == x1 && y == y1) break;
+                        long e2 = err * 2;
+                        if (e2 > -dy) { err -= dy; x += sx; }
+                        if (e2 < dx) { err += dx; y += sy; }
+                    }
+                }
+                return Value.Null;
+            }
+            case 115: { // surf_circle
+                if (_surfs.TryGetValue(a[0].I, out var s)) {
+                    long cx = a[1].I, cy = a[2].I, r = a[3].I;
+                    uint col = unchecked((uint)a[4].I);
+                    if (r >= 0 && ((col >> 24) & 0xFF) > 0) {
+                        int y0 = Math.Max(0, (int)(cy - r)), y1 = Math.Min(s.H - 1, (int)(cy + r));
+                        long r2 = r * r;
+                        for (int py = y0; py <= y1; py++) {
+                            long dy = py - cy, rem = r2 - dy * dy;
+                            if (rem < 0) continue;
+                            int span = (int)Math.Sqrt(rem);
+                            int x0 = Math.Max(0, (int)cx - span), x1 = Math.Min(s.W - 1, (int)cx + span);
+                            int b = py * s.W;
+                            for (int px = x0; px <= x1; px++) s.Pix[b + px] = BlendARGB(s.Pix[b + px], col);
+                        }
+                    }
+                }
+                return Value.Null;
+            }
+            case 116: { // surf_tri
+                if (_surfs.TryGetValue(a[0].I, out var s) && a[1].Kind == ValueKind.Array && a[1].Arr != null && a[1].Arr.Count >= 6) {
+                    var arr = a[1].Arr;
+                    uint col = unchecked((uint)a[2].I);
+                    if (((col >> 24) & 0xFF) == 0) return Value.Null;
+                    bool useZ = arr.Count >= 9;
+                    double x0 = AsDbl(arr[0]), y0 = AsDbl(arr[1]), z0 = useZ ? AsDbl(arr[2]) : 0;
+                    double x1 = useZ ? AsDbl(arr[3]) : AsDbl(arr[2]), y1 = useZ ? AsDbl(arr[4]) : AsDbl(arr[3]), z1 = useZ ? AsDbl(arr[5]) : 0;
+                    double x2 = useZ ? AsDbl(arr[6]) : AsDbl(arr[4]), y2 = useZ ? AsDbl(arr[7]) : AsDbl(arr[5]), z2 = useZ ? AsDbl(arr[8]) : 0;
+                    double area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+                    if (area == 0) return Value.Null;
+                    if (area < 0) { (x1, x2) = (x2, x1); (y1, y2) = (y2, y1); (z1, z2) = (z2, z1); area = -area; }
+                    double invA = 1.0 / area;
+                    int minX = Math.Max(0, (int)Math.Floor(Math.Min(x0, Math.Min(x1, x2))));
+                    int maxX = Math.Min(s.W - 1, (int)Math.Ceiling(Math.Max(x0, Math.Max(x1, x2))));
+                    int minY = Math.Max(0, (int)Math.Floor(Math.Min(y0, Math.Min(y1, y2))));
+                    int maxY = Math.Min(s.H - 1, (int)Math.Ceiling(Math.Max(y0, Math.Max(y1, y2))));
+                    for (int py = minY; py <= maxY; py++) {
+                        double fy = py + 0.5;
+                        int b = py * s.W;
+                        for (int px = minX; px <= maxX; px++) {
+                            double fx = px + 0.5;
+                            double w0 = (x2 - x1) * (fy - y1) - (y2 - y1) * (fx - x1);
+                            double w1 = (x0 - x2) * (fy - y2) - (y0 - y2) * (fx - x2);
+                            double w2 = (x1 - x0) * (fy - y0) - (y1 - y0) * (fx - x0);
+                            if (w0 >= 0 && w1 >= 0 && w2 >= 0) {
+                                int idx = b + px;
+                                if (useZ) {
+                                    float z = (float)((w0 * z0 + w1 * z1 + w2 * z2) * invA);
+                                    if (z >= s.ZBuf[idx]) continue;
+                                    s.ZBuf[idx] = z;
+                                }
+                                s.Pix[idx] = BlendARGB(s.Pix[idx], col);
+                            }
+                        }
+                    }
+                }
+                return Value.Null;
+            }
+            case 117: { // surf_blit
+                if (_surfs.TryGetValue(a[0].I, out var dst) && _surfs.TryGetValue(a[1].I, out var src)) {
+                    int dx0 = (int)a[2].I, dy0 = (int)a[3].I, sx0 = 0, sy0 = 0, cw = src.W, ch = src.H;
+                    if (dx0 < 0) { sx0 = -dx0; cw += dx0; dx0 = 0; }
+                    if (dy0 < 0) { sy0 = -dy0; ch += dy0; dy0 = 0; }
+                    if (dx0 + cw > dst.W) cw = dst.W - dx0;
+                    if (dy0 + ch > dst.H) ch = dst.H - dy0;
+                    for (int row = 0; row < ch; row++) {
+                        int sb = (sy0 + row) * src.W + sx0, db = (dy0 + row) * dst.W + dx0;
+                        for (int col = 0; col < cw; col++) {
+                            uint c = src.Pix[sb + col];
+                            if ((c >> 24) == 0) continue;
+                            dst.Pix[db + col] = BlendARGB(dst.Pix[db + col], c);
+                        }
+                    }
+                }
+                return Value.Null;
+            }
+            case 118: { // surf_save_bmp
+                if (_prog.Sandboxed) Fatal("[Cryo Security] Sandbox: surf_save_bmp() blocked");
+                if (!_surfs.TryGetValue(a[0].I, out var s)) return Value.FromBool(false);
+                int w = s.W, h = s.H, stride = (w * 3 + 3) & ~3, imgSz = stride * h, fSz = 54 + imgSz;
+                var buf = new byte[fSz];
+                buf[0] = (byte)'B'; buf[1] = (byte)'M';
+                BitConverter.TryWriteBytes(buf.AsSpan(2, 4), (uint)fSz);
+                BitConverter.TryWriteBytes(buf.AsSpan(10, 4), 54u);
+                BitConverter.TryWriteBytes(buf.AsSpan(14, 4), 40u);
+                BitConverter.TryWriteBytes(buf.AsSpan(18, 4), (uint)w);
+                BitConverter.TryWriteBytes(buf.AsSpan(22, 4), (uint)h);
+                BitConverter.TryWriteBytes(buf.AsSpan(26, 2), (ushort)1);
+                BitConverter.TryWriteBytes(buf.AsSpan(28, 2), (ushort)24);
+                BitConverter.TryWriteBytes(buf.AsSpan(34, 4), (uint)imgSz);
+                for (int y = 0; y < h; y++) {
+                    int sr = (h - 1 - y) * w, dof = 54 + y * stride;
+                    for (int x = 0; x < w; x++) {
+                        uint c = s.Pix[sr + x];
+                        buf[dof + x * 3 + 0] = (byte)(c & 0xFF);
+                        buf[dof + x * 3 + 1] = (byte)((c >> 8) & 0xFF);
+                        buf[dof + x * 3 + 2] = (byte)((c >> 16) & 0xFF);
+                    }
+                }
+                try { File.WriteAllBytes(a[1].ToString(), buf); return Value.FromBool(true); }
+                catch { return Value.FromBool(false); }
+            }
+            case 119: { _surfs.TryRemove(a[0].I, out _); return Value.Null; }
             default:
                 return Value.Null;
         }

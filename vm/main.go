@@ -12,6 +12,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -148,25 +149,93 @@ func denied(what, capability, subject string) {
 		" — grant it with " + capability + " in PYRO_POLICY")
 }
 
-// pathAllowed: the cleaned absolute path must sit inside one of the granted
-// roots. Cleaning first is what stops "./data/../../etc/passwd" walking out of
-// a granted directory.
-func pathAllowed(roots []string, target string) bool {
+// Phase 23 — Hard security & anti-exploit resource limits.
+const (
+	maxThreadsLimit   = 128
+	maxChildDepth     = 8
+	maxFBufElems      = 16 * 1024 * 1024 // 128 MB max per fbuf
+	maxFBufHandles    = 256
+	maxSurfDim        = 8192
+	maxSurfPixels     = 16 * 1024 * 1024 // 16 megapixels max
+	maxSurfHandles    = 128
+	maxChanCap        = 65536
+	maxChanHandles    = 1024
+	maxRepeatBytes    = 32 * 1024 * 1024 // 32 MB max string repeat
+	maxHTTPRespBytes  = 32 * 1024 * 1024 // 32 MB max HTTP body
+	maxPolyglotBytes  = 16 * 1024 * 1024 // 16 MB max stdout/stderr
+	polyglotTimeout   = 30 * time.Second
+)
+
+var (
+	vmMaxSteps   int64
+	vmTimeoutMs  int64
+	vmDeadline   time.Time
+)
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	rem := l.max - l.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			l.buf.Write(p[:rem])
+		} else {
+			l.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func resolveRealPath(target string) (string, bool) {
+	if strings.ContainsRune(target, 0) {
+		return "", false
+	}
 	abs, err := filepath.Abs(target)
 	if err != nil {
-		return false
+		return "", false
 	}
 	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = filepath.Clean(resolved)
+	} else {
+		// Target may not exist yet (e.g. write_file): resolve its parent dir
+		// so a symlinked directory cannot escape a granted root.
+		dir := filepath.Dir(abs)
+		base := filepath.Base(abs)
+		if rdir, derr := filepath.EvalSymlinks(dir); derr == nil {
+			abs = filepath.Clean(filepath.Join(rdir, base))
+		}
+	}
+	return abs, true
+}
+
+// pathAllowed: the cleaned, symlink-resolved absolute path must sit inside one
+// of the granted roots. Rejects NUL bytes, symlink escapes, and case-bypass on Windows.
+func pathAllowed(roots []string, target string) bool {
+	abs, ok := resolveRealPath(target)
+	if !ok {
+		return false
+	}
+	cmpAbs := abs
+	if runtime.GOOS == "windows" {
+		cmpAbs = strings.ToLower(cmpAbs)
+	}
 	for _, r := range roots {
 		if r == "*" {
 			return true
 		}
-		ra, err := filepath.Abs(r)
-		if err != nil {
+		ra, rok := resolveRealPath(r)
+		if !rok {
 			continue
 		}
-		ra = filepath.Clean(ra)
-		if abs == ra || strings.HasPrefix(abs, ra+string(filepath.Separator)) {
+		cmpRa := ra
+		if runtime.GOOS == "windows" {
+			cmpRa = strings.ToLower(cmpRa)
+		}
+		if cmpAbs == cmpRa || strings.HasPrefix(cmpAbs, cmpRa+string(filepath.Separator)) {
 			return true
 		}
 	}
@@ -195,6 +264,9 @@ func hostOf(rawurl string) string {
 
 // The five gates. Each aborts with a message naming the capability.
 func capFS(read bool, path, what string) {
+	if strings.ContainsRune(path, 0) {
+		fatal("[Cryo Security] InvalidPath: NUL byte rejected in " + what)
+	}
 	if !sandboxed && !policy.active && !artifact.active {
 		return
 	}
@@ -913,13 +985,37 @@ type vmChan struct {
 	closed bool
 }
 
+type vmSurface struct {
+	w    int
+	h    int
+	pix  []uint32
+	zbuf []float32
+}
+
+type workerScratch struct {
+	stack  []Value
+	locals []Value
+	frames []frame
+}
+
 var (
 	vmNextHandle atomic.Int64
-	vmSyncMu     sync.Mutex
+	vmSyncMu     sync.RWMutex
 	vmThreads    = map[int64]*vmThread{}
 	vmChans      = map[int64]*vmChan{}
 	vmMutexes    = map[int64]*sync.Mutex{}
 	vmAtomics    = map[int64]*atomic.Int64{}
+	vmFBufs      = map[int64][]float64{}
+	vmSurfs      = map[int64]*vmSurface{}
+	vmWorkerPool = sync.Pool{
+		New: func() any {
+			return &workerScratch{
+				stack:  make([]Value, stackInit),
+				locals: make([]Value, localsInit),
+				frames: make([]frame, 1, 64),
+			}
+		},
+	}
 )
 
 func cloneValue(v Value) Value {
@@ -956,6 +1052,9 @@ func cloneValue(v Value) Value {
 }
 
 func spawnOSThread(p *Program, fnVal Value, parentGlobals []Value) int64 {
+	if activeOSThreads.Load() >= maxThreadsLimit {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: maximum concurrent threads (%d) exceeded", maxThreadsLimit))
+	}
 	if fnVal.k != kFunc {
 		fatal("thread_spawn() requires a function or closure")
 	}
@@ -1004,13 +1103,32 @@ func spawnOSThread(p *Program, fnVal Value, parentGlobals []Value) int64 {
 }
 
 func joinOSThread(id int64) (Value, string) {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	th, ok := vmThreads[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return vNull(), fmt.Sprintf("[Cryo Concurrency] invalid thread handle %d", id)
 	}
 	<-th.done
+	// Keep recently joined handles idempotent; prune ancient completed entries
+	// only when a long-running game loop exceeds 4096 live/completed handles.
+	vmSyncMu.RLock()
+	tooMany := len(vmThreads) > 4096
+	vmSyncMu.RUnlock()
+	if tooMany {
+		vmSyncMu.Lock()
+		cutoff := id - 1024
+		for k, v := range vmThreads {
+			if k < cutoff {
+				select {
+				case <-v.done:
+					delete(vmThreads, k)
+				default:
+				}
+			}
+		}
+		vmSyncMu.Unlock()
+	}
 	if th.errMsg != "" {
 		return vNull(), th.errMsg
 	}
@@ -1021,6 +1139,15 @@ func chanNew(cap int64) int64 {
 	if cap < 0 {
 		cap = 0
 	}
+	if cap > maxChanCap {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: channel capacity %d exceeds limit (%d)", cap, maxChanCap))
+	}
+	vmSyncMu.RLock()
+	tooMany := len(vmChans) >= maxChanHandles
+	vmSyncMu.RUnlock()
+	if tooMany {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: maximum channels (%d) exceeded", maxChanHandles))
+	}
 	id := vmNextHandle.Add(1)
 	vmSyncMu.Lock()
 	vmChans[id] = &vmChan{ch: make(chan Value, int(cap))}
@@ -1029,9 +1156,9 @@ func chanNew(cap int64) int64 {
 }
 
 func chanSend(id int64, val Value) (sent bool) {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	c, ok := vmChans[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return false
 	}
@@ -1051,9 +1178,9 @@ func chanSend(id int64, val Value) (sent bool) {
 }
 
 func chanRecv(id int64) Value {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	c, ok := vmChans[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return vNull()
 	}
@@ -1065,9 +1192,9 @@ func chanRecv(id int64) Value {
 }
 
 func chanTryRecv(id int64) Value {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	c, ok := vmChans[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return vMap(map[any]Value{"ok": vBool(false), "value": vNull(), "closed": vBool(true)})
 	}
@@ -1083,9 +1210,9 @@ func chanTryRecv(id int64) Value {
 }
 
 func chanClose(id int64) {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	c, ok := vmChans[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return
 	}
@@ -1106,18 +1233,18 @@ func mutexNew() int64 {
 }
 
 func mutexLock(id int64) {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	m, ok := vmMutexes[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if ok {
 		m.Lock()
 	}
 }
 
 func mutexUnlock(id int64) {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	m, ok := vmMutexes[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if ok {
 		m.Unlock()
 	}
@@ -1134,9 +1261,9 @@ func atomicNew(init int64) int64 {
 }
 
 func atomicLoad(id int64) int64 {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	a, ok := vmAtomics[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return 0
 	}
@@ -1144,18 +1271,18 @@ func atomicLoad(id int64) int64 {
 }
 
 func atomicStore(id, val int64) {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	a, ok := vmAtomics[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if ok {
 		a.Store(val)
 	}
 }
 
 func atomicAdd(id, delta int64) int64 {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	a, ok := vmAtomics[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return 0
 	}
@@ -1163,13 +1290,464 @@ func atomicAdd(id, delta int64) int64 {
 }
 
 func atomicCAS(id, oldVal, newVal int64) bool {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	a, ok := vmAtomics[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return false
 	}
 	return a.CompareAndSwap(oldVal, newVal)
+}
+
+// ── Phase 21: Zero-Copy Shared Typed Float Buffers & Native Graphics Surfaces ──
+
+func fbufNew(n int64) int64 {
+	if n < 0 {
+		n = 0
+	}
+	if n > maxFBufElems {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: fbuf_new(%d) exceeds max elements (%d)", n, maxFBufElems))
+	}
+	vmSyncMu.RLock()
+	tooMany := len(vmFBufs) >= maxFBufHandles
+	vmSyncMu.RUnlock()
+	if tooMany {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: maximum fbuf handles (%d) exceeded", maxFBufHandles))
+	}
+	id := vmNextHandle.Add(1)
+	buf := make([]float64, int(n))
+	vmSyncMu.Lock()
+	vmFBufs[id] = buf
+	vmSyncMu.Unlock()
+	return id
+}
+
+func fbufGet(id, idx int64) float64 {
+	vmSyncMu.RLock()
+	buf, ok := vmFBufs[id]
+	vmSyncMu.RUnlock()
+	if !ok || idx < 0 || int(idx) >= len(buf) {
+		return 0.0
+	}
+	return buf[idx]
+}
+
+func fbufSet(id, idx int64, val float64) {
+	vmSyncMu.RLock()
+	buf, ok := vmFBufs[id]
+	vmSyncMu.RUnlock()
+	if !ok || idx < 0 || int(idx) >= len(buf) {
+		return
+	}
+	buf[idx] = val
+}
+
+func fbufLen(id int64) int64 {
+	vmSyncMu.RLock()
+	buf, ok := vmFBufs[id]
+	vmSyncMu.RUnlock()
+	if !ok {
+		return 0
+	}
+	return int64(len(buf))
+}
+
+func fbufFree(id int64) {
+	vmSyncMu.Lock()
+	delete(vmFBufs, id)
+	vmSyncMu.Unlock()
+}
+
+func blendARGB(dst, src uint32) uint32 {
+	sa := (src >> 24) & 0xFF
+	if sa == 255 {
+		return src
+	}
+	if sa == 0 {
+		return dst
+	}
+	inv := 255 - sa
+	sr, sg, sb := (src>>16)&0xFF, (src>>8)&0xFF, src&0xFF
+	dr, dg, db := (dst>>16)&0xFF, (dst>>8)&0xFF, dst&0xFF
+	da := (dst >> 24) & 0xFF
+	or := (sr*sa + dr*inv + 127) / 255
+	og := (sg*sa + dg*inv + 127) / 255
+	ob := (sb*sa + db*inv + 127) / 255
+	oa := sa + (da*inv+127)/255
+	if oa > 255 {
+		oa = 255
+	}
+	return (oa << 24) | (or << 16) | (og << 8) | ob
+}
+
+func surfNew(w, h int64) int64 {
+	if w < 1 {
+		w = 1
+	}
+	if h < 1 {
+		h = 1
+	}
+	if w > maxSurfDim || h > maxSurfDim || w*h > maxSurfPixels {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: surf_new(%d, %d) exceeds safe limit (%dx%d / %d px)", w, h, maxSurfDim, maxSurfDim, maxSurfPixels))
+	}
+	vmSyncMu.RLock()
+	tooMany := len(vmSurfs) >= maxSurfHandles
+	vmSyncMu.RUnlock()
+	if tooMany {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: maximum surface handles (%d) exceeded", maxSurfHandles))
+	}
+	n := int(w * h)
+	z := make([]float32, n)
+	inf := float32(math.Inf(1))
+	for i := range z {
+		z[i] = inf
+	}
+	s := &vmSurface{
+		w:    int(w),
+		h:    int(h),
+		pix:  make([]uint32, n),
+		zbuf: z,
+	}
+	id := vmNextHandle.Add(1)
+	vmSyncMu.Lock()
+	vmSurfs[id] = s
+	vmSyncMu.Unlock()
+	return id
+}
+
+func surfLookup(id int64) *vmSurface {
+	vmSyncMu.RLock()
+	s := vmSurfs[id]
+	vmSyncMu.RUnlock()
+	return s
+}
+
+func surfClear(id int64, col uint32) {
+	s := surfLookup(id)
+	if s == nil {
+		return
+	}
+	pix := s.pix
+	for i := range pix {
+		pix[i] = col
+	}
+	z := s.zbuf
+	inf := float32(math.Inf(1))
+	for i := range z {
+		z[i] = inf
+	}
+}
+
+func surfSet(id, x, y int64, col uint32) {
+	s := surfLookup(id)
+	if s == nil || x < 0 || y < 0 || int(x) >= s.w || int(y) >= s.h {
+		return
+	}
+	idx := int(y)*s.w + int(x)
+	s.pix[idx] = blendARGB(s.pix[idx], col)
+}
+
+func surfGet(id, x, y int64) int64 {
+	s := surfLookup(id)
+	if s == nil || x < 0 || y < 0 || int(x) >= s.w || int(y) >= s.h {
+		return 0
+	}
+	return int64(s.pix[int(y)*s.w+int(x)])
+}
+
+func surfRect(id, x, y, rw, rh int64, col uint32) {
+	s := surfLookup(id)
+	if s == nil || rw <= 0 || rh <= 0 {
+		return
+	}
+	x0, y0 := int(x), int(y)
+	x1, y1 := x0+int(rw), y0+int(rh)
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	if x1 > s.w {
+		x1 = s.w
+	}
+	if y1 > s.h {
+		y1 = s.h
+	}
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	sa := (col >> 24) & 0xFF
+	if sa == 0 {
+		return
+	}
+	pix := s.pix
+	w := s.w
+	if sa == 255 {
+		for py := y0; py < y1; py++ {
+			row := pix[py*w+x0 : py*w+x1]
+			for i := range row {
+				row[i] = col
+			}
+		}
+	} else {
+		for py := y0; py < y1; py++ {
+			base := py * w
+			for px := x0; px < x1; px++ {
+				pix[base+px] = blendARGB(pix[base+px], col)
+			}
+		}
+	}
+}
+
+func surfLine(id, x0, y0, x1, y1 int64, col uint32) {
+	s := surfLookup(id)
+	if s == nil {
+		return
+	}
+	dx := x1 - x0
+	if dx < 0 {
+		dx = -dx
+	}
+	dy := y1 - y0
+	if dy < 0 {
+		dy = -dy
+	}
+	sx := int64(1)
+	if x0 > x1 {
+		sx = -1
+	}
+	sy := int64(1)
+	if y0 > y1 {
+		sy = -1
+	}
+	err := dx - dy
+	x, y := x0, y0
+	for {
+		if x >= 0 && y >= 0 && int(x) < s.w && int(y) < s.h {
+			idx := int(y)*s.w + int(x)
+			s.pix[idx] = blendARGB(s.pix[idx], col)
+		}
+		if x == x1 && y == y1 {
+			break
+		}
+		e2 := err * 2
+		if e2 > -dy {
+			err -= dy
+			x += sx
+		}
+		if e2 < dx {
+			err += dx
+			y += sy
+		}
+	}
+}
+
+func surfCircle(id, cx, cy, r int64, col uint32) {
+	s := surfLookup(id)
+	if s == nil || r < 0 {
+		return
+	}
+	sa := (col >> 24) & 0xFF
+	if sa == 0 {
+		return
+	}
+	y0 := int(cy - r)
+	y1 := int(cy + r)
+	if y0 < 0 {
+		y0 = 0
+	}
+	if y1 >= s.h {
+		y1 = s.h - 1
+	}
+	r2 := r * r
+	pix := s.pix
+	w := s.w
+	for py := y0; py <= y1; py++ {
+		dy := int64(py) - cy
+		rem := r2 - dy*dy
+		if rem < 0 {
+			continue
+		}
+		span := int(math.Sqrt(float64(rem)))
+		x0 := int(cx) - span
+		x1 := int(cx) + span
+		if x0 < 0 {
+			x0 = 0
+		}
+		if x1 >= w {
+			x1 = w - 1
+		}
+		base := py * w
+		if sa == 255 {
+			for px := x0; px <= x1; px++ {
+				pix[base+px] = col
+			}
+		} else {
+			for px := x0; px <= x1; px++ {
+				pix[base+px] = blendARGB(pix[base+px], col)
+			}
+		}
+	}
+}
+
+func surfTri(id int64, coords Value, col uint32) {
+	s := surfLookup(id)
+	if s == nil || coords.k != kArray || coords.arr == nil {
+		return
+	}
+	arr := *coords.arr
+	if len(arr) < 6 {
+		return
+	}
+	sa := (col >> 24) & 0xFF
+	if sa == 0 {
+		return
+	}
+	useZ := len(arr) >= 9
+	var x0, y0, z0, x1, y1, z1, x2, y2, z2 float64
+	if useZ {
+		x0, y0, z0 = arr[0].asFloat(), arr[1].asFloat(), arr[2].asFloat()
+		x1, y1, z1 = arr[3].asFloat(), arr[4].asFloat(), arr[5].asFloat()
+		x2, y2, z2 = arr[6].asFloat(), arr[7].asFloat(), arr[8].asFloat()
+	} else {
+		x0, y0 = arr[0].asFloat(), arr[1].asFloat()
+		x1, y1 = arr[2].asFloat(), arr[3].asFloat()
+		x2, y2 = arr[4].asFloat(), arr[5].asFloat()
+	}
+	area := (x1-x0)*(y2-y0) - (y1-y0)*(x2-x0)
+	if area == 0 {
+		return
+	}
+	// Ensure consistent winding for edge function sign
+	if area < 0 {
+		x1, x2 = x2, x1
+		y1, y2 = y2, y1
+		z1, z2 = z2, z1
+		area = -area
+	}
+	invArea := 1.0 / area
+	minX := int(math.Floor(math.Min(x0, math.Min(x1, x2))))
+	maxX := int(math.Ceil(math.Max(x0, math.Max(x1, x2))))
+	minY := int(math.Floor(math.Min(y0, math.Min(y1, y2))))
+	maxY := int(math.Ceil(math.Max(y0, math.Max(y1, y2))))
+	if minX < 0 {
+		minX = 0
+	}
+	if minY < 0 {
+		minY = 0
+	}
+	if maxX >= s.w {
+		maxX = s.w - 1
+	}
+	if maxY >= s.h {
+		maxY = s.h - 1
+	}
+	pix := s.pix
+	zbuf := s.zbuf
+	w := s.w
+	for py := minY; py <= maxY; py++ {
+		fy := float64(py) + 0.5
+		base := py * w
+		for px := minX; px <= maxX; px++ {
+			fx := float64(px) + 0.5
+			w0 := (x2-x1)*(fy-y1) - (y2-y1)*(fx-x1)
+			w1 := (x0-x2)*(fy-y2) - (y0-y2)*(fx-x2)
+			w2 := (x1-x0)*(fy-y0) - (y1-y0)*(fx-x0)
+			if w0 >= 0 && w1 >= 0 && w2 >= 0 {
+				idx := base + px
+				if useZ {
+					z := float32((w0*z0 + w1*z1 + w2*z2) * invArea)
+					if z >= zbuf[idx] {
+						continue
+					}
+					zbuf[idx] = z
+				}
+				pix[idx] = blendARGB(pix[idx], col)
+			}
+		}
+	}
+}
+
+func surfBlit(dstID, srcID, dx, dy int64) {
+	dst := surfLookup(dstID)
+	src := surfLookup(srcID)
+	if dst == nil || src == nil {
+		return
+	}
+	sx0, sy0 := 0, 0
+	dx0, dy0 := int(dx), int(dy)
+	cw, ch := src.w, src.h
+	if dx0 < 0 {
+		sx0 = -dx0
+		cw += dx0
+		dx0 = 0
+	}
+	if dy0 < 0 {
+		sy0 = -dy0
+		ch += dy0
+		dy0 = 0
+	}
+	if dx0+cw > dst.w {
+		cw = dst.w - dx0
+	}
+	if dy0+ch > dst.h {
+		ch = dst.h - dy0
+	}
+	if cw <= 0 || ch <= 0 {
+		return
+	}
+	for row := 0; row < ch; row++ {
+		sBase := (sy0+row)*src.w + sx0
+		dBase := (dy0+row)*dst.w + dx0
+		for col := 0; col < cw; col++ {
+			c := src.pix[sBase+col]
+			if (c >> 24) == 0 {
+				continue
+			}
+			dst.pix[dBase+col] = blendARGB(dst.pix[dBase+col], c)
+		}
+	}
+}
+
+func surfSaveBMP(id int64, path string) bool {
+	capFS(false, path, "surf_save_bmp()")
+	s := surfLookup(id)
+	if s == nil {
+		return false
+	}
+	w, h := s.w, s.h
+	rowStride := (w*3 + 3) &^ 3
+	imgSize := rowStride * h
+	fileSize := 54 + imgSize
+	buf := make([]byte, fileSize)
+	buf[0], buf[1] = 'B', 'M'
+	binary.LittleEndian.PutUint32(buf[2:6], uint32(fileSize))
+	binary.LittleEndian.PutUint32(buf[10:14], 54)
+	binary.LittleEndian.PutUint32(buf[14:18], 40)
+	binary.LittleEndian.PutUint32(buf[18:22], uint32(w))
+	binary.LittleEndian.PutUint32(buf[22:26], uint32(h))
+	binary.LittleEndian.PutUint16(buf[26:28], 1)
+	binary.LittleEndian.PutUint16(buf[28:30], 24)
+	binary.LittleEndian.PutUint32(buf[34:38], uint32(imgSize))
+	pix := s.pix
+	for y := 0; y < h; y++ {
+		srcRow := (h - 1 - y) * w
+		dstOff := 54 + y*rowStride
+		for x := 0; x < w; x++ {
+			c := pix[srcRow+x]
+			buf[dstOff+x*3+0] = byte(c & 0xFF)
+			buf[dstOff+x*3+1] = byte((c >> 8) & 0xFF)
+			buf[dstOff+x*3+2] = byte((c >> 16) & 0xFF)
+		}
+	}
+	return os.WriteFile(path, buf, 0644) == nil
+}
+
+func surfFree(id int64) {
+	vmSyncMu.Lock()
+	delete(vmSurfs, id)
+	vmSyncMu.Unlock()
 }
 
 func fatal(msg string) {
@@ -1408,6 +1986,8 @@ func runPolyglotExec(lang, code, inputJSON string) Value {
 		})
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), polyglotTimeout)
+	defer cancel()
 	var cmd *exec.Cmd
 	switch l {
 	case "python", "py":
@@ -1417,47 +1997,54 @@ func runPolyglotExec(lang, code, inputJSON string) Value {
 		} else if _, err := exec.LookPath(pyBin); err != nil {
 			pyBin = "python"
 		}
-		cmd = exec.Command(pyBin, tmpPath)
+		cmd = exec.CommandContext(ctx, pyBin, tmpPath)
 	case "node", "js", "javascript":
-		cmd = exec.Command("node", tmpPath)
+		cmd = exec.CommandContext(ctx, "node", tmpPath)
 	case "go":
-		cmd = exec.Command("go", "run", tmpPath)
+		cmd = exec.CommandContext(ctx, "go", "run", tmpPath)
 	case "shell", "sh", "powershell", "bash":
 		if runtime.GOOS == "windows" {
-			cmd = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpPath)
+			cmd = exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpPath)
 		} else {
-			cmd = exec.Command("sh", tmpPath)
+			cmd = exec.CommandContext(ctx, "sh", tmpPath)
 		}
 	}
 
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
+	outBuf := &limitedBuffer{max: maxPolyglotBytes}
+	errBuf := &limitedBuffer{max: maxPolyglotBytes}
+	cmd.Stdout = outBuf
+	cmd.Stderr = errBuf
 	cmd.Stdin = strings.NewReader(inputJSON)
 	cmd.Env = append(os.Environ(), "CRYO_INPUT="+inputJSON, "PYTHONIOENCODING=utf-8")
 
 	err = cmd.Run()
 	var exitCode int64 = 0
-	if err != nil {
+	if ctx.Err() == context.DeadlineExceeded {
+		exitCode = 124
+		errBuf.buf.WriteString("[Cryo Security] ResourceLimit: polyglot_exec() timed out after 30s")
+	} else if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			exitCode = int64(ee.ExitCode())
 		} else {
 			exitCode = 1
-			if errBuf.Len() == 0 {
-				errBuf.WriteString(err.Error())
+			if errBuf.buf.Len() == 0 {
+				errBuf.buf.WriteString(err.Error())
 			}
 		}
 	}
 	return vMap(map[any]Value{
 		"ok":          vBool(exitCode == 0),
 		"exit_code":   vInt(exitCode),
-		"stdout":      vStr(outBuf.String()),
-		"stderr":      vStr(errBuf.String()),
+		"stdout":      vStr(outBuf.buf.String()),
+		"stderr":      vStr(errBuf.buf.String()),
 		"duration_ms": vInt(time.Since(t0).Milliseconds()),
 	})
 }
 
 func runChildPyro(path string, childArgs []string) (rc int64) {
+	if childDepth >= maxChildDepth {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: maximum nested .pyro depth (%d) exceeded", maxChildDepth))
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "[Pyro VM] run_pyro: could not read: "+err.Error())
@@ -1843,18 +2430,35 @@ func runEntryImpl(p *Program, entryFn int, initArgs []Value, initGlobals []Value
 		fatal(msg)
 	}
 	code := p.code
-	stack := make([]Value, stackInit)
+	var stack []Value
+	var localsPool []Value
+	var frames []frame
+	if isWorker {
+		ws := vmWorkerPool.Get().(*workerScratch)
+		stack = ws.stack
+		localsPool = ws.locals
+		frames = ws.frames[:1]
+		defer func() {
+			clear(stack)
+			clear(localsPool)
+			clear(frames)
+			ws.stack = stack
+			ws.locals = localsPool
+			ws.frames = frames[:1]
+			vmWorkerPool.Put(ws)
+		}()
+	} else {
+		stack = make([]Value, stackInit)
+		localsPool = make([]Value, localsInit)
+		frames = make([]frame, 1, 64)
+	}
 	sp := 0
-	// Pre-allocated flat locals pool (starts small in L1 cache, doubles on demand)
-	// eliminates per-call heap allocations during deep recursion.
-	localsPool := make([]Value, localsInit)
 
 	main := p.funcs[entryFn]
 	checkLocals(0, int(main.nlocals))
 	if int(main.nlocals) > len(localsPool) {
 		localsPool = growLocals(localsPool, int(main.nlocals), nil)
 	}
-	frames := make([]frame, 1, 64)
 	frames[0] = frame{retpc: -1, locals: localsPool[0:main.nlocals], fn: entryFn, localsBase: 0}
 	curLocals := frames[0].locals
 	if len(initArgs) > 0 {
@@ -1994,7 +2598,19 @@ func runEntryImpl(p *Program, entryFn int, initArgs []Value, initGlobals []Value
 	profSet(p.entryFn)
 	defer profEnd(p.funcs)
 
+	limitsOn := vmMaxSteps > 0 || vmTimeoutMs > 0
+	var stepCount int64 = 0
+
 	for {
+		if limitsOn {
+			stepCount++
+			if vmMaxSteps > 0 && stepCount > vmMaxSteps {
+				abort(fmt.Sprintf("[Cryo Security] ResourceLimit: instruction budget (%d) exceeded", vmMaxSteps))
+			}
+			if vmTimeoutMs > 0 && (stepCount&4095) == 0 && time.Now().After(vmDeadline) {
+				abort(fmt.Sprintf("[Cryo Security] ResourceLimit: execution timeout (%d ms) exceeded", vmTimeoutMs))
+			}
+		}
 		// 11.25 — the debugger's only per-instruction cost. dbgOn is false in
 		// every normal run, and `continue` with no breakpoints set turns it
 		// back off, so a debugged program runs at full speed once it is past
@@ -2516,7 +3132,7 @@ func httpGet(url string) string {
 		return ""
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPRespBytes))
 	if err != nil {
 		return ""
 	}
@@ -2531,7 +3147,7 @@ func httpPost(url, body string) string {
 		return ""
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPRespBytes))
 	if err != nil {
 		return ""
 	}
@@ -2686,14 +3302,10 @@ func native(id int, a []Value) Value {
 		}
 		return goToValue(raw)
 	case 24: // http_get(url) -> body (string); "" in case of error
-		if sandboxed {
-			capNet(a[0].String(), "http_get()")
-		}
+		capNet(a[0].String(), "http_get()")
 		return vStr(httpGet(a[0].String()))
 	case 25: // http_post(url, body) -> response body (string)
-		if sandboxed {
-			capNet(a[0].String(), "http_post()")
-		}
+		capNet(a[0].String(), "http_post()")
 		return vStr(httpPost(a[0].String(), a[1].String()))
 	case 26: // sleep(ms) -> pause; returns null
 		ms := a[0].i
@@ -2793,12 +3405,16 @@ func native(id int, a []Value) Value {
 		return vBool(strings.HasPrefix(a[0].String(), a[1].String()))
 	case 36: // ends_with(s, suffix) -> bool
 		return vBool(strings.HasSuffix(a[0].String(), a[1].String()))
-	case 37: // repeat(s, n) -> string  (n<0 treated as 0)
+	case 37: // repeat(s, n) -> string  (n<0 treated as 0, bounded to prevent OOM)
 		n := nativeInt(a[1])
 		if n < 0 {
 			n = 0
 		}
-		return vStr(strings.Repeat(a[0].String(), int(n)))
+		sv := a[0].String()
+		if len(sv) > 0 && n > int64(maxRepeatBytes/len(sv)) {
+			fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: repeat() output exceeds %d bytes", maxRepeatBytes))
+		}
+		return vStr(strings.Repeat(sv, int(n)))
 	case 38: // sort(arr) -> new array sorted ascending (stable)
 		if a[0].k != kArray {
 			fatal("sort() expects an array")
@@ -3295,6 +3911,63 @@ func native(id int, a []Value) Value {
 		return vInt(atomicAdd(nativeInt(a[0]), nativeInt(a[1])))
 	case 96: // atomic_cas(a, old, new) -> bool
 		return vBool(atomicCAS(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2])))
+	// ── Phase 21: game-engine math, shared typed buffers & native graphics ──
+	case 97: // sin(x)
+		return vFloat(math.Sin(a[0].asFloat()))
+	case 98: // cos(x)
+		return vFloat(math.Cos(a[0].asFloat()))
+	case 99: // tan(x)
+		return vFloat(math.Tan(a[0].asFloat()))
+	case 100: // atan2(y, x)
+		return vFloat(math.Atan2(a[0].asFloat(), a[1].asFloat()))
+	case 101: // exp(x)
+		return vFloat(math.Exp(a[0].asFloat()))
+	case 102: // log(x)
+		return vFloat(math.Log(a[0].asFloat()))
+	case 103: // monotonic_us()
+		return vInt(time.Since(vmStartTime).Microseconds())
+	case 104: // fbuf_new(len) -> int
+		return vInt(fbufNew(nativeInt(a[0])))
+	case 105: // fbuf_get(h, idx) -> number
+		return vFloat(fbufGet(nativeInt(a[0]), nativeInt(a[1])))
+	case 106: // fbuf_set(h, idx, val) -> null
+		fbufSet(nativeInt(a[0]), nativeInt(a[1]), a[2].asFloat())
+		return vNull()
+	case 107: // fbuf_len(h) -> int
+		return vInt(fbufLen(nativeInt(a[0])))
+	case 108: // fbuf_free(h) -> null
+		fbufFree(nativeInt(a[0]))
+		return vNull()
+	case 109: // surf_new(w, h) -> int
+		return vInt(surfNew(nativeInt(a[0]), nativeInt(a[1])))
+	case 110: // surf_clear(s, argb) -> null
+		surfClear(nativeInt(a[0]), uint32(nativeInt(a[1])))
+		return vNull()
+	case 111: // surf_set(s, x, y, argb) -> null
+		surfSet(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2]), uint32(nativeInt(a[3])))
+		return vNull()
+	case 112: // surf_get(s, x, y) -> int
+		return vInt(surfGet(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2])))
+	case 113: // surf_rect(s, x, y, w, h, argb) -> null
+		surfRect(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2]), nativeInt(a[3]), nativeInt(a[4]), uint32(nativeInt(a[5])))
+		return vNull()
+	case 114: // surf_line(s, x0, y0, x1, y1, argb) -> null
+		surfLine(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2]), nativeInt(a[3]), nativeInt(a[4]), uint32(nativeInt(a[5])))
+		return vNull()
+	case 115: // surf_circle(s, cx, cy, r, argb) -> null
+		surfCircle(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2]), nativeInt(a[3]), uint32(nativeInt(a[4])))
+		return vNull()
+	case 116: // surf_tri(s, coords, argb) -> null
+		surfTri(nativeInt(a[0]), a[1], uint32(nativeInt(a[2])))
+		return vNull()
+	case 117: // surf_blit(dst, src, dx, dy) -> null
+		surfBlit(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2]), nativeInt(a[3]))
+		return vNull()
+	case 118: // surf_save_bmp(s, path) -> bool
+		return vBool(surfSaveBMP(nativeInt(a[0]), a[1].String()))
+	case 119: // surf_free(s) -> null
+		surfFree(nativeInt(a[0]))
+		return vNull()
 
 	}
 	fatal(fmt.Sprintf("unknown native builtin: id=%d", id))
@@ -3594,6 +4267,20 @@ func main() {
 			profOut = val
 		case "--key":
 			keySpec = val
+		case "--sandbox":
+			sandboxed = true
+		case "--max-steps":
+			n, err := strconv.ParseInt(val, 10, 64)
+			if err != nil || n < 0 {
+				fatal("--max-steps needs a non-negative integer, got " + val)
+			}
+			vmMaxSteps = n
+		case "--timeout-ms":
+			n, err := strconv.ParseInt(val, 10, 64)
+			if err != nil || n < 0 {
+				fatal("--timeout-ms needs a non-negative integer, got " + val)
+			}
+			vmTimeoutMs = n
 		case "--help", "-h":
 			fmt.Print(usage)
 			return
@@ -3632,6 +4319,23 @@ func main() {
 	}
 	if os.Getenv("PYRO_SANDBOX") == "1" {
 		sandboxed = true
+	}
+	if vmMaxSteps == 0 {
+		if sv := os.Getenv("PYRO_MAX_STEPS"); sv != "" {
+			if n, err := strconv.ParseInt(sv, 10, 64); err == nil && n > 0 {
+				vmMaxSteps = n
+			}
+		}
+	}
+	if vmTimeoutMs == 0 {
+		if tv := os.Getenv("PYRO_TIMEOUT_MS"); tv != "" {
+			if n, err := strconv.ParseInt(tv, 10, 64); err == nil && n > 0 {
+				vmTimeoutMs = n
+			}
+		}
+	}
+	if vmTimeoutMs > 0 {
+		vmDeadline = time.Now().Add(time.Duration(vmTimeoutMs) * time.Millisecond)
 	}
 	// progArgs was set above, where the program was chosen: a BUNDLED
 	// executable consumes no file argument, so re-slicing here would eat

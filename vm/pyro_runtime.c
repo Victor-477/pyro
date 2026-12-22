@@ -3682,6 +3682,221 @@ Value native(int id, Value* a, int argc) {
         case 89: case 90: case 91: case 92: case 93: case 94: case 95: case 96:
             fatal("multi-threading natives (82-96) require the Go or C# Pyro VM, or --backend go");
             return val_null();
+        case 97: return val_float(sin(value_as_float(a[0])));
+        case 98: return val_float(cos(value_as_float(a[0])));
+        case 99: return val_float(tan(value_as_float(a[0])));
+        case 100: return val_float(atan2(value_as_float(a[0]), value_as_float(a[1])));
+        case 101: return val_float(exp(value_as_float(a[0])));
+        case 102: return val_float(log(value_as_float(a[0])));
+        case 103: return val_int(pyro_get_mono_ms() * 1000LL);
+        case 104: case 105: case 106: case 107: case 108:
+        case 109: case 110: case 111: case 112: case 113:
+        case 114: case 115: case 116: case 117: case 118: case 119:
+            {
+                /* Shared typed float buffers (104-108) & native RGBA surfaces (109-119) */
+                typedef struct { double* data; int64_t len; } PyroFBuf;
+                typedef struct { int w, h; uint32_t* pix; float* zbuf; } PyroSurf;
+                static PyroFBuf g_fbufs[256];
+                static int g_nfbufs = 0;
+                static PyroSurf g_surfs[128];
+                static int g_nsurfs = 0;
+                if (id == 104) {
+                    int64_t n = (a[0].kind == VAL_INT) ? a[0].as.i : (int64_t)value_as_float(a[0]);
+                    if (n < 0) n = 0;
+                    if (n > 16777216) { fatal("[Cryo Security] ResourceLimit: fbuf_new exceeds max elements (16777216)"); return val_int(0); }
+                    if (g_nfbufs >= 256) { fatal("[Cryo Security] ResourceLimit: maximum fbuf handles (256) exceeded"); return val_int(0); }
+                    int idx = g_nfbufs++;
+                    g_fbufs[idx].data = (double*)calloc((size_t)(n > 0 ? n : 1), sizeof(double));
+                    g_fbufs[idx].len = n;
+                    return val_int((int64_t)(idx + 1));
+                }
+                if (id == 105) {
+                    int64_t h = a[0].as.i - 1, ix = a[1].as.i;
+                    if (h >= 0 && h < g_nfbufs && g_fbufs[h].data && ix >= 0 && ix < g_fbufs[h].len)
+                        return val_float(g_fbufs[h].data[ix]);
+                    return val_float(0.0);
+                }
+                if (id == 106) {
+                    int64_t h = a[0].as.i - 1, ix = a[1].as.i;
+                    if (h >= 0 && h < g_nfbufs && g_fbufs[h].data && ix >= 0 && ix < g_fbufs[h].len)
+                        g_fbufs[h].data[ix] = value_as_float(a[2]);
+                    return val_null();
+                }
+                if (id == 107) {
+                    int64_t h = a[0].as.i - 1;
+                    return val_int((h >= 0 && h < g_nfbufs && g_fbufs[h].data) ? g_fbufs[h].len : 0);
+                }
+                if (id == 108) {
+                    int64_t h = a[0].as.i - 1;
+                    if (h >= 0 && h < g_nfbufs && g_fbufs[h].data) { free(g_fbufs[h].data); g_fbufs[h].data = NULL; g_fbufs[h].len = 0; }
+                    return val_null();
+                }
+                if (id == 109) {
+                    int64_t w64 = a[0].as.i, h64 = a[1].as.i;
+                    if (w64 < 1) w64 = 1;
+                    if (h64 < 1) h64 = 1;
+                    if (w64 > 8192 || h64 > 8192 || w64 * h64 > 16777216) {
+                        fatal("[Cryo Security] ResourceLimit: surf_new exceeds safe limit (8192x8192 / 16777216 px)");
+                        return val_int(0);
+                    }
+                    int w = (int)w64, hh = (int)h64;
+                    if (g_nsurfs >= 128) { fatal("[Cryo Security] ResourceLimit: maximum surface handles (128) exceeded"); return val_int(0); }
+                    int idx = g_nsurfs++;
+                    size_t np = (size_t)w * (size_t)hh;
+                    g_surfs[idx].w = w; g_surfs[idx].h = hh;
+                    g_surfs[idx].pix = (uint32_t*)calloc(np, sizeof(uint32_t));
+                    g_surfs[idx].zbuf = (float*)malloc(np * sizeof(float));
+                    for (size_t i = 0; i < np; i++) g_surfs[idx].zbuf[i] = 1e30f;
+                    return val_int((int64_t)(idx + 1));
+                }
+                int64_t sh = a[0].as.i - 1;
+                if (sh < 0 || sh >= g_nsurfs || !g_surfs[sh].pix) return (id == 112) ? val_int(0) : (id == 118 ? val_bool(false) : val_null());
+                PyroSurf* s = &g_surfs[sh];
+                if (id == 110) {
+                    uint32_t col = (uint32_t)a[1].as.i;
+                    size_t np = (size_t)s->w * (size_t)s->h;
+                    for (size_t i = 0; i < np; i++) { s->pix[i] = col; s->zbuf[i] = 1e30f; }
+                    return val_null();
+                }
+                if (id == 111) {
+                    int x = (int)a[1].as.i, y = (int)a[2].as.i;
+                    if (x >= 0 && y >= 0 && x < s->w && y < s->h) s->pix[y * s->w + x] = (uint32_t)a[3].as.i;
+                    return val_null();
+                }
+                if (id == 112) {
+                    int x = (int)a[1].as.i, y = (int)a[2].as.i;
+                    return val_int((x >= 0 && y >= 0 && x < s->w && y < s->h) ? (int64_t)s->pix[y * s->w + x] : 0);
+                }
+                if (id == 113) {
+                    int x0 = (int)a[1].as.i, y0 = (int)a[2].as.i, x1 = x0 + (int)a[3].as.i, y1 = y0 + (int)a[4].as.i;
+                    uint32_t col = (uint32_t)a[5].as.i;
+                    if (x0 < 0) x0 = 0;
+                    if (y0 < 0) y0 = 0;
+                    if (x1 > s->w) x1 = s->w;
+                    if (y1 > s->h) y1 = s->h;
+                    for (int py = y0; py < y1; py++) for (int px = x0; px < x1; px++) s->pix[py * s->w + px] = col;
+                    return val_null();
+                }
+                if (id == 114) {
+                    int64_t x0 = a[1].as.i, y0 = a[2].as.i, x1 = a[3].as.i, y1 = a[4].as.i;
+                    uint32_t col = (uint32_t)a[5].as.i;
+                    int64_t dx = llabs(x1 - x0), dy = llabs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, err = dx - dy;
+                    while (1) {
+                        if (x0 >= 0 && y0 >= 0 && x0 < s->w && y0 < s->h) s->pix[y0 * s->w + x0] = col;
+                        if (x0 == x1 && y0 == y1) break;
+                        int64_t e2 = err * 2;
+                        if (e2 > -dy) { err -= dy; x0 += sx; }
+                        if (e2 < dx) { err += dx; y0 += sy; }
+                    }
+                    return val_null();
+                }
+                if (id == 115) {
+                    int64_t cx = a[1].as.i, cy = a[2].as.i, r = a[3].as.i;
+                    uint32_t col = (uint32_t)a[4].as.i;
+                    if (r >= 0) {
+                        int y0 = (int)(cy - r); if (y0 < 0) y0 = 0;
+                        int y1 = (int)(cy + r); if (y1 >= s->h) y1 = s->h - 1;
+                        for (int py = y0; py <= y1; py++) {
+                            int64_t dy = py - cy, rem = r * r - dy * dy;
+                            if (rem < 0) continue;
+                            int sp = (int)sqrt((double)rem);
+                            int x0 = (int)cx - sp; if (x0 < 0) x0 = 0;
+                            int x1 = (int)cx + sp; if (x1 >= s->w) x1 = s->w - 1;
+                            for (int px = x0; px <= x1; px++) s->pix[py * s->w + px] = col;
+                        }
+                    }
+                    return val_null();
+                }
+                if (id == 116) {
+                    if (a[1].kind == VAL_ARRAY && a[1].as.arr && a[1].as.arr->length >= 6) {
+                        RcArray* arr = a[1].as.arr;
+                        uint32_t col = (uint32_t)a[2].as.i;
+                        bool useZ = arr->length >= 9;
+                        double x0 = value_as_float(arr->items[0]), y0 = value_as_float(arr->items[1]), z0 = useZ ? value_as_float(arr->items[2]) : 0;
+                        double x1 = value_as_float(arr->items[useZ ? 3 : 2]), y1 = value_as_float(arr->items[useZ ? 4 : 3]), z1 = useZ ? value_as_float(arr->items[5]) : 0;
+                        double x2 = value_as_float(arr->items[useZ ? 6 : 4]), y2 = value_as_float(arr->items[useZ ? 7 : 5]), z2 = useZ ? value_as_float(arr->items[8]) : 0;
+                        double area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+                        if (area != 0) {
+                            if (area < 0) { double t; t=x1;x1=x2;x2=t; t=y1;y1=y2;y2=t; t=z1;z1=z2;z2=t; area = -area; }
+                            double invA = 1.0 / area;
+                            int minX = (int)floor(fmin(x0, fmin(x1, x2))), maxX = (int)ceil(fmax(x0, fmax(x1, x2)));
+                            int minY = (int)floor(fmin(y0, fmin(y1, y2))), maxY = (int)ceil(fmax(y0, fmax(y1, y2)));
+                            if (minX < 0) minX = 0; if (minY < 0) minY = 0;
+                            if (maxX >= s->w) maxX = s->w - 1; if (maxY >= s->h) maxY = s->h - 1;
+                            for (int py = minY; py <= maxY; py++) {
+                                double fy = py + 0.5;
+                                for (int px = minX; px <= maxX; px++) {
+                                    double fx = px + 0.5;
+                                    double w0 = (x2-x1)*(fy-y1)-(y2-y1)*(fx-x1);
+                                    double w1 = (x0-x2)*(fy-y2)-(y0-y2)*(fx-x2);
+                                    double w2 = (x1-x0)*(fy-y0)-(y1-y0)*(fx-x0);
+                                    if (w0 >= 0 && w1 >= 0 && w2 >= 0) {
+                                        int idx = py * s->w + px;
+                                        if (useZ) {
+                                            float z = (float)((w0*z0 + w1*z1 + w2*z2) * invA);
+                                            if (z >= s->zbuf[idx]) continue;
+                                            s->zbuf[idx] = z;
+                                        }
+                                        s->pix[idx] = col;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return val_null();
+                }
+                if (id == 117) {
+                    int64_t srch = a[1].as.i - 1;
+                    if (srch >= 0 && srch < g_nsurfs && g_surfs[srch].pix) {
+                        PyroSurf* src = &g_surfs[srch];
+                        int dx0 = (int)a[2].as.i, dy0 = (int)a[3].as.i;
+                        for (int r = 0; r < src->h; r++) {
+                            int dy = dy0 + r; if (dy < 0 || dy >= s->h) continue;
+                            for (int c = 0; c < src->w; c++) {
+                                int dx = dx0 + c; if (dx < 0 || dx >= s->w) continue;
+                                uint32_t px = src->pix[r * src->w + c];
+                                if (px >> 24) s->pix[dy * s->w + dx] = px;
+                            }
+                        }
+                    }
+                    return val_null();
+                }
+                if (id == 118) {
+                    char* path = value_to_string(a[1]);
+                    cap_fs(false, path, "surf_save_bmp()");
+                    int w = s->w, h = s->h, stride = (w * 3 + 3) & ~3, imgSz = stride * h, fSz = 54 + imgSz;
+                    unsigned char* buf = (unsigned char*)calloc((size_t)fSz, 1);
+                    bool ok = false;
+                    if (buf) {
+                        buf[0] = 'B'; buf[1] = 'M';
+                        buf[2]=(unsigned char)(fSz); buf[3]=(unsigned char)(fSz>>8); buf[4]=(unsigned char)(fSz>>16); buf[5]=(unsigned char)(fSz>>24);
+                        buf[10]=54; buf[14]=40;
+                        buf[18]=(unsigned char)(w); buf[19]=(unsigned char)(w>>8); buf[20]=(unsigned char)(w>>16); buf[21]=(unsigned char)(w>>24);
+                        buf[22]=(unsigned char)(h); buf[23]=(unsigned char)(h>>8); buf[24]=(unsigned char)(h>>16); buf[25]=(unsigned char)(h>>24);
+                        buf[26]=1; buf[28]=24;
+                        buf[34]=(unsigned char)(imgSz); buf[35]=(unsigned char)(imgSz>>8); buf[36]=(unsigned char)(imgSz>>16); buf[37]=(unsigned char)(imgSz>>24);
+                        for (int y = 0; y < h; y++) {
+                            int sr = (h - 1 - y) * w, dof = 54 + y * stride;
+                            for (int x = 0; x < w; x++) {
+                                uint32_t c = s->pix[sr + x];
+                                buf[dof + x*3 + 0] = (unsigned char)(c & 0xFF);
+                                buf[dof + x*3 + 1] = (unsigned char)((c >> 8) & 0xFF);
+                                buf[dof + x*3 + 2] = (unsigned char)((c >> 16) & 0xFF);
+                            }
+                        }
+                        FILE* f = pyro_fopen(path, "wb");
+                        if (f) { ok = (fwrite(buf, 1, (size_t)fSz, f) == (size_t)fSz); fclose(f); }
+                        free(buf);
+                    }
+                    free(path);
+                    return val_bool(ok);
+                }
+                if (id == 119) {
+                    free(s->pix); free(s->zbuf); s->pix = NULL; s->zbuf = NULL; s->w = 0; s->h = 0;
+                    return val_null();
+                }
+                return val_null();
+            }
     }
     fatal("unknown native builtin");
     return val_null();

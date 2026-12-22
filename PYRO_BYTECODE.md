@@ -120,7 +120,14 @@ and the AOT), and the self-hosted generator (`nativeId` in
 | 87 | `chan_try_recv` | 88 | `chan_close` | 89 | `mutex_new` |
 | 90 | `mutex_lock` | 91 | `mutex_unlock` | 92 | `atomic_new` |
 | 93 | `atomic_load` | 94 | `atomic_store` | 95 | `atomic_add` |
-| 96 | `atomic_cas` | | | | |
+| 96 | `atomic_cas` | 97 | `sin` | 98 | `cos` |
+| 99 | `tan` | 100 | `atan2` | 101 | `exp` |
+| 102 | `log` | 103 | `monotonic_us` | 104 | `fbuf_new` |
+| 105 | `fbuf_get` | 106 | `fbuf_set` | 107 | `fbuf_len` |
+| 108 | `fbuf_free` | 109 | `surf_new` | 110 | `surf_clear` |
+| 111 | `surf_set` | 112 | `surf_get` | 113 | `surf_rect` |
+| 114 | `surf_line` | 115 | `surf_circle` | 116 | `surf_tri` |
+| 117 | `surf_blit` | 118 | `surf_save_bmp` | 119 | `surf_free` |
 
 Enums generate no code: each member (`Nivel_ALTO`) becomes an integer constant at
 compile time.
