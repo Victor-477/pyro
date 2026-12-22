@@ -11,7 +11,12 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -28,7 +33,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // HTTP client shared by http_get/http_post. Its Timeout is refreshed from
@@ -519,18 +527,162 @@ func nativeInt(v Value) int64 {
 	return int64(v.asFloat())
 }
 
-// nativePad implements pad_start/pad_end with JS padStart/padEnd semantics:
-// the pad string is repeated and truncated to fill exactly (width-len) bytes.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func utf8CharAt(s string, idx int64) (string, bool) {
+	if idx < 0 {
+		return "", false
+	}
+	if idx < int64(len(s)) {
+		ascii := true
+		for j := int64(0); j <= idx; j++ {
+			if s[j] >= utf8.RuneSelf {
+				ascii = false
+				break
+			}
+		}
+		if ascii {
+			return s[idx : idx+1], true
+		}
+	}
+	var pos int64
+	for bp := 0; bp < len(s); {
+		_, sz := utf8.DecodeRuneInString(s[bp:])
+		if pos == idx {
+			return s[bp : bp+sz], true
+		}
+		bp += sz
+		pos++
+	}
+	return "", false
+}
+
+func utf8CharSlice(s string, start, end int64) string {
+	if isASCII(s) {
+		n := int64(len(s))
+		if start < 0 {
+			start = 0
+		}
+		if end > n {
+			end = n
+		}
+		if start >= end {
+			return ""
+		}
+		return s[start:end]
+	}
+	if start < 0 {
+		start = 0
+	}
+	if end <= start {
+		return ""
+	}
+	byteStart, byteEnd := len(s), len(s)
+	var ci int64
+	for bp := 0; bp < len(s); {
+		if ci == start {
+			byteStart = bp
+		}
+		if ci == end {
+			byteEnd = bp
+			break
+		}
+		_, sz := utf8.DecodeRuneInString(s[bp:])
+		bp += sz
+		ci++
+	}
+	if byteStart >= len(s) || byteStart >= byteEnd {
+		return ""
+	}
+	return s[byteStart:byteEnd]
+}
+
+func utf8Substr(s string, start, n int64) string {
+	if isASCII(s) {
+		ln := int64(len(s))
+		if start < 0 {
+			start = 0
+		}
+		if start > ln {
+			start = ln
+		}
+		if n < 0 {
+			return s[start:]
+		}
+		end := ln
+		if n < ln-start {
+			end = start + n
+		}
+		return s[start:end]
+	}
+	if start < 0 {
+		start = 0
+	}
+	if n == 0 {
+		return ""
+	}
+	if n < 0 {
+		var ci int64
+		for bp := 0; bp < len(s); {
+			if ci == start {
+				return s[bp:]
+			}
+			_, sz := utf8.DecodeRuneInString(s[bp:])
+			bp += sz
+			ci++
+		}
+		return ""
+	}
+	byteStart, byteEnd := len(s), len(s)
+	var ci, taken int64
+	started := false
+	for bp := 0; bp < len(s); {
+		if !started && ci == start {
+			byteStart = bp
+			started = true
+		}
+		if started {
+			if taken == n {
+				byteEnd = bp
+				break
+			}
+			taken++
+		}
+		_, sz := utf8.DecodeRuneInString(s[bp:])
+		bp += sz
+		ci++
+	}
+	if !started || byteStart >= byteEnd {
+		return ""
+	}
+	return s[byteStart:byteEnd]
+}
+
+// nativePad implements pad_start/pad_end with Unicode character counting (#30).
 func nativePad(s string, width int, pad string, atStart bool) string {
-	if len(s) >= width || pad == "" {
+	cur := utf8.RuneCountInString(s)
+	if cur >= width || pad == "" {
 		return s
 	}
-	need := width - len(s)
+	need := width - cur
+	padLen := utf8.RuneCountInString(pad)
 	var b strings.Builder
-	for b.Len() < need {
+	written := 0
+	for written+padLen <= need {
 		b.WriteString(pad)
+		written += padLen
 	}
-	filler := b.String()[:need]
+	if written < need {
+		b.WriteString(utf8Substr(pad, 0, int64(need-written)))
+	}
+	filler := b.String()
 	if atStart {
 		return filler + s
 	}
@@ -670,12 +822,13 @@ type handler struct {
 // What it does NOT buy: CPU parallelism. Two compute-bound tasks take as long
 // as running them one after the other. The win is on WAITING — see sleep.
 type task struct {
-	id       int
-	stack    []Value
-	sp       int
-	frames   []frame
-	pc       int
-	handlers []handler
+	id         int
+	stack      []Value
+	sp         int
+	localsPool []Value
+	frames     []frame
+	pc         int
+	handlers   []handler
 
 	done   bool
 	result Value
@@ -735,7 +888,302 @@ func stackTrace() string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
+type childExit struct{ code int64 }
+type threadPanic struct{ msg string }
+
+var (
+	childDepth      int
+	outWriter       io.Writer = os.Stdout
+	outMu           sync.Mutex
+	activeOSThreads atomic.Int64
+	childErrBuf     *strings.Builder
+)
+
+// ── Phase 19: Real OS Multi-Threading, Channels, Mutexes & Atomics ──
+
+type vmThread struct {
+	done   chan struct{}
+	result Value
+	errMsg string
+}
+
+type vmChan struct {
+	ch     chan Value
+	mu     sync.Mutex
+	closed bool
+}
+
+var (
+	vmNextHandle atomic.Int64
+	vmSyncMu     sync.Mutex
+	vmThreads    = map[int64]*vmThread{}
+	vmChans      = map[int64]*vmChan{}
+	vmMutexes    = map[int64]*sync.Mutex{}
+	vmAtomics    = map[int64]*atomic.Int64{}
+)
+
+func cloneValue(v Value) Value {
+	switch v.k {
+	case kArray:
+		if v.arr == nil {
+			return vArr([]Value{})
+		}
+		src := *v.arr
+		dst := make([]Value, len(src))
+		for i, e := range src {
+			dst[i] = cloneValue(e)
+		}
+		return vArr(dst)
+	case kMap:
+		dst := make(map[any]Value, len(v.m))
+		for k, e := range v.m {
+			dst[k] = cloneValue(e)
+		}
+		return vMap(dst)
+	case kFunc:
+		if v.arr == nil {
+			return v
+		}
+		src := *v.arr
+		dst := make([]Value, len(src))
+		for i, e := range src {
+			dst[i] = cloneValue(e)
+		}
+		return vClosure(v.i, dst)
+	default:
+		return v
+	}
+}
+
+func spawnOSThread(p *Program, fnVal Value, parentGlobals []Value) int64 {
+	if fnVal.k != kFunc {
+		fatal("thread_spawn() requires a function or closure")
+	}
+	fi := int(fnVal.i)
+	if fi < 0 || fi >= len(p.funcs) {
+		fatal("thread_spawn(): invalid function index")
+	}
+	var initArgs []Value
+	if fnVal.arr != nil && len(*fnVal.arr) > 0 {
+		src := *fnVal.arr
+		initArgs = make([]Value, len(src))
+		for i, e := range src {
+			initArgs[i] = cloneValue(e)
+		}
+	}
+	var clonedGlobals []Value
+	if len(parentGlobals) > 0 {
+		clonedGlobals = make([]Value, len(parentGlobals))
+		for i, g := range parentGlobals {
+			clonedGlobals[i] = cloneValue(g)
+		}
+	}
+	id := vmNextHandle.Add(1)
+	th := &vmThread{done: make(chan struct{})}
+	vmSyncMu.Lock()
+	vmThreads[id] = th
+	vmSyncMu.Unlock()
+
+	activeOSThreads.Add(1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if tp, ok := r.(threadPanic); ok {
+					th.errMsg = tp.msg
+				} else {
+					th.errMsg = fmt.Sprintf("thread panic: %v", r)
+				}
+			}
+			activeOSThreads.Add(-1)
+			close(th.done)
+		}()
+		res := runEntryImpl(p, fi, initArgs, clonedGlobals, true)
+		th.result = cloneValue(res)
+	}()
+	return id
+}
+
+func joinOSThread(id int64) (Value, string) {
+	vmSyncMu.Lock()
+	th, ok := vmThreads[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return vNull(), fmt.Sprintf("[Cryo Concurrency] invalid thread handle %d", id)
+	}
+	<-th.done
+	if th.errMsg != "" {
+		return vNull(), th.errMsg
+	}
+	return cloneValue(th.result), ""
+}
+
+func chanNew(cap int64) int64 {
+	if cap < 0 {
+		cap = 0
+	}
+	id := vmNextHandle.Add(1)
+	vmSyncMu.Lock()
+	vmChans[id] = &vmChan{ch: make(chan Value, int(cap))}
+	vmSyncMu.Unlock()
+	return id
+}
+
+func chanSend(id int64, val Value) (sent bool) {
+	vmSyncMu.Lock()
+	c, ok := vmChans[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return false
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return false
+	}
+	c.mu.Unlock()
+	defer func() {
+		if recover() != nil {
+			sent = false
+		}
+	}()
+	c.ch <- cloneValue(val)
+	return true
+}
+
+func chanRecv(id int64) Value {
+	vmSyncMu.Lock()
+	c, ok := vmChans[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return vNull()
+	}
+	v, open := <-c.ch
+	if !open {
+		return vNull()
+	}
+	return cloneValue(v)
+}
+
+func chanTryRecv(id int64) Value {
+	vmSyncMu.Lock()
+	c, ok := vmChans[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return vMap(map[any]Value{"ok": vBool(false), "value": vNull(), "closed": vBool(true)})
+	}
+	select {
+	case v, open := <-c.ch:
+		if !open {
+			return vMap(map[any]Value{"ok": vBool(false), "value": vNull(), "closed": vBool(true)})
+		}
+		return vMap(map[any]Value{"ok": vBool(true), "value": cloneValue(v), "closed": vBool(false)})
+	default:
+		return vMap(map[any]Value{"ok": vBool(false), "value": vNull(), "closed": vBool(false)})
+	}
+}
+
+func chanClose(id int64) {
+	vmSyncMu.Lock()
+	c, ok := vmChans[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	if !c.closed {
+		c.closed = true
+		close(c.ch)
+	}
+	c.mu.Unlock()
+}
+
+func mutexNew() int64 {
+	id := vmNextHandle.Add(1)
+	vmSyncMu.Lock()
+	vmMutexes[id] = &sync.Mutex{}
+	vmSyncMu.Unlock()
+	return id
+}
+
+func mutexLock(id int64) {
+	vmSyncMu.Lock()
+	m, ok := vmMutexes[id]
+	vmSyncMu.Unlock()
+	if ok {
+		m.Lock()
+	}
+}
+
+func mutexUnlock(id int64) {
+	vmSyncMu.Lock()
+	m, ok := vmMutexes[id]
+	vmSyncMu.Unlock()
+	if ok {
+		m.Unlock()
+	}
+}
+
+func atomicNew(init int64) int64 {
+	id := vmNextHandle.Add(1)
+	a := &atomic.Int64{}
+	a.Store(init)
+	vmSyncMu.Lock()
+	vmAtomics[id] = a
+	vmSyncMu.Unlock()
+	return id
+}
+
+func atomicLoad(id int64) int64 {
+	vmSyncMu.Lock()
+	a, ok := vmAtomics[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return 0
+	}
+	return a.Load()
+}
+
+func atomicStore(id, val int64) {
+	vmSyncMu.Lock()
+	a, ok := vmAtomics[id]
+	vmSyncMu.Unlock()
+	if ok {
+		a.Store(val)
+	}
+}
+
+func atomicAdd(id, delta int64) int64 {
+	vmSyncMu.Lock()
+	a, ok := vmAtomics[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return 0
+	}
+	return a.Add(delta)
+}
+
+func atomicCAS(id, oldVal, newVal int64) bool {
+	vmSyncMu.Lock()
+	a, ok := vmAtomics[id]
+	vmSyncMu.Unlock()
+	if !ok {
+		return false
+	}
+	return a.CompareAndSwap(oldVal, newVal)
+}
+
 func fatal(msg string) {
+	if childDepth > 0 {
+		if childErrBuf != nil {
+			childErrBuf.WriteString(msg)
+		} else {
+			fmt.Fprintln(os.Stderr, "[Pyro VM] "+msg)
+			if tr := stackTrace(); tr != "" {
+				fmt.Fprintln(os.Stderr, tr)
+			}
+		}
+		panic(childExit{code: 1})
+	}
 	if cpuStop != nil {
 		cpuStop()
 		cpuStop = nil
@@ -745,6 +1193,314 @@ func fatal(msg string) {
 		fmt.Fprintln(os.Stderr, tr)
 	}
 	os.Exit(1)
+}
+
+func makeCaptureResult(ok bool, exitCode int64, stdout, errMsg string, durMs int64, includeResult bool, res Value) Value {
+	m := map[any]Value{
+		"ok":          vBool(ok),
+		"exit_code":   vInt(exitCode),
+		"stdout":      vStr(stdout),
+		"error":       vStr(errMsg),
+		"duration_ms": vInt(durMs),
+	}
+	if includeResult {
+		m["result"] = res
+	}
+	return vMap(m)
+}
+
+func runChildCaptured(path string, childArgs []string, forceSandbox bool) Value {
+	t0 := time.Now()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return makeCaptureResult(false, 1, "", "could not read: "+err.Error(), time.Since(t0).Milliseconds(), false, vNull())
+	}
+	savedArgs := progArgs
+	savedAssets := assets
+	savedDbgLines := dbgLines
+	savedDbgFuncs := dbgFuncs
+	savedDbgFrames := dbgFrames
+	savedDbgPC := dbgPC
+	savedArtifact := artifact
+	savedSandboxed := sandboxed
+	savedDbgOn := dbgOn
+	savedOut := outWriter
+	savedErrBuf := childErrBuf
+
+	var outBuf bytes.Buffer
+	var errBuf strings.Builder
+	ok := true
+	var exitCode int64 = 0
+
+	childDepth++
+	func() {
+		defer func() {
+			childDepth--
+			progArgs = savedArgs
+			assets = savedAssets
+			dbgLines = savedDbgLines
+			dbgFuncs = savedDbgFuncs
+			dbgFrames = savedDbgFrames
+			dbgPC = savedDbgPC
+			artifact = savedArtifact
+			sandboxed = savedSandboxed
+			dbgOn = savedDbgOn
+			outWriter = savedOut
+			childErrBuf = savedErrBuf
+			if r := recover(); r != nil {
+				if ce, isCE := r.(childExit); isCE {
+					ok = false
+					exitCode = ce.code
+				} else {
+					panic(r)
+				}
+			}
+		}()
+
+		progArgs = childArgs
+		assets = map[string]string{}
+		artifact = capPolicy{}
+		sandboxed = savedSandboxed || forceSandbox
+		dbgOn = false
+		outWriter = &outBuf
+		childErrBuf = &errBuf
+		childProg := load(data)
+		runEntry(childProg, childProg.entryFn, nil)
+	}()
+
+	return makeCaptureResult(ok, exitCode, outBuf.String(), errBuf.String(), time.Since(t0).Milliseconds(), false, vNull())
+}
+
+func callChildCaptured(path string, fnName string, fnArgs []Value, forceSandbox bool) Value {
+	t0 := time.Now()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return makeCaptureResult(false, 1, "", "could not read: "+err.Error(), time.Since(t0).Milliseconds(), true, vNull())
+	}
+	savedArgs := progArgs
+	savedAssets := assets
+	savedDbgLines := dbgLines
+	savedDbgFuncs := dbgFuncs
+	savedDbgFrames := dbgFrames
+	savedDbgPC := dbgPC
+	savedArtifact := artifact
+	savedSandboxed := sandboxed
+	savedDbgOn := dbgOn
+	savedOut := outWriter
+	savedErrBuf := childErrBuf
+
+	var outBuf bytes.Buffer
+	var errBuf strings.Builder
+	ok := true
+	var exitCode int64 = 0
+	res := vNull()
+
+	childDepth++
+	func() {
+		defer func() {
+			childDepth--
+			progArgs = savedArgs
+			assets = savedAssets
+			dbgLines = savedDbgLines
+			dbgFuncs = savedDbgFuncs
+			dbgFrames = savedDbgFrames
+			dbgPC = savedDbgPC
+			artifact = savedArtifact
+			sandboxed = savedSandboxed
+			dbgOn = savedDbgOn
+			outWriter = savedOut
+			childErrBuf = savedErrBuf
+			if r := recover(); r != nil {
+				if ce, isCE := r.(childExit); isCE {
+					ok = false
+					exitCode = ce.code
+				} else {
+					panic(r)
+				}
+			}
+		}()
+
+		progArgs = nil
+		assets = map[string]string{}
+		artifact = capPolicy{}
+		sandboxed = savedSandboxed || forceSandbox
+		dbgOn = false
+		outWriter = &outBuf
+		childErrBuf = &errBuf
+		childProg := load(data)
+
+		fnIdx := -1
+		for i, f := range childProg.funcs {
+			if f.name == fnName {
+				fnIdx = i
+				break
+			}
+		}
+		if fnIdx < 0 {
+			ok = false
+			exitCode = 1
+			errBuf.WriteString("function '" + fnName + "' not found in " + path)
+			return
+		}
+		fn := childProg.funcs[fnIdx]
+		if len(fnArgs) != int(fn.nparams) {
+			ok = false
+			exitCode = 1
+			errBuf.WriteString(fmt.Sprintf("function '%s' expects %d argument(s), got %d", fnName, fn.nparams, len(fnArgs)))
+			return
+		}
+		res = runEntry(childProg, fnIdx, fnArgs)
+	}()
+
+	return makeCaptureResult(ok, exitCode, outBuf.String(), errBuf.String(), time.Since(t0).Milliseconds(), true, res)
+}
+
+func runPolyglotExec(lang, code, inputJSON string) Value {
+	t0 := time.Now()
+	l := strings.ToLower(strings.TrimSpace(lang))
+	capExec(l, "polyglot_exec()")
+
+	var ext string
+	switch l {
+	case "python", "py":
+		ext = ".py"
+	case "node", "js", "javascript":
+		ext = ".js"
+	case "go":
+		ext = ".go"
+	case "shell", "sh", "powershell", "bash":
+		if runtime.GOOS == "windows" {
+			ext = ".ps1"
+		} else {
+			ext = ".sh"
+		}
+	default:
+		return vMap(map[any]Value{
+			"ok":          vBool(false),
+			"exit_code":   vInt(1),
+			"stdout":      vStr(""),
+			"stderr":      vStr("unsupported polyglot language: " + lang + " (supported: python, node, go, shell)"),
+			"duration_ms": vInt(time.Since(t0).Milliseconds()),
+		})
+	}
+
+	tmp, err := os.CreateTemp("", "cryo_pg_*"+ext)
+	if err != nil {
+		return vMap(map[any]Value{
+			"ok":          vBool(false),
+			"exit_code":   vInt(1),
+			"stdout":      vStr(""),
+			"stderr":      vStr("failed to create temp script: " + err.Error()),
+			"duration_ms": vInt(time.Since(t0).Milliseconds()),
+		})
+	}
+	tmpPath := tmp.Name()
+	_, werr := tmp.WriteString(code)
+	cerr := tmp.Close()
+	defer os.Remove(tmpPath)
+	if werr != nil || cerr != nil {
+		return vMap(map[any]Value{
+			"ok":          vBool(false),
+			"exit_code":   vInt(1),
+			"stdout":      vStr(""),
+			"stderr":      vStr("failed to write temp script"),
+			"duration_ms": vInt(time.Since(t0).Milliseconds()),
+		})
+	}
+
+	var cmd *exec.Cmd
+	switch l {
+	case "python", "py":
+		pyBin := "python3"
+		if runtime.GOOS == "windows" {
+			pyBin = "python"
+		} else if _, err := exec.LookPath(pyBin); err != nil {
+			pyBin = "python"
+		}
+		cmd = exec.Command(pyBin, tmpPath)
+	case "node", "js", "javascript":
+		cmd = exec.Command("node", tmpPath)
+	case "go":
+		cmd = exec.Command("go", "run", tmpPath)
+	case "shell", "sh", "powershell", "bash":
+		if runtime.GOOS == "windows" {
+			cmd = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpPath)
+		} else {
+			cmd = exec.Command("sh", tmpPath)
+		}
+	}
+
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	cmd.Stdin = strings.NewReader(inputJSON)
+	cmd.Env = append(os.Environ(), "CRYO_INPUT="+inputJSON, "PYTHONIOENCODING=utf-8")
+
+	err = cmd.Run()
+	var exitCode int64 = 0
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			exitCode = int64(ee.ExitCode())
+		} else {
+			exitCode = 1
+			if errBuf.Len() == 0 {
+				errBuf.WriteString(err.Error())
+			}
+		}
+	}
+	return vMap(map[any]Value{
+		"ok":          vBool(exitCode == 0),
+		"exit_code":   vInt(exitCode),
+		"stdout":      vStr(outBuf.String()),
+		"stderr":      vStr(errBuf.String()),
+		"duration_ms": vInt(time.Since(t0).Milliseconds()),
+	})
+}
+
+func runChildPyro(path string, childArgs []string) (rc int64) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "[Pyro VM] run_pyro: could not read: "+err.Error())
+		return 1
+	}
+	savedArgs := progArgs
+	savedAssets := assets
+	savedDbgLines := dbgLines
+	savedDbgFuncs := dbgFuncs
+	savedDbgFrames := dbgFrames
+	savedDbgPC := dbgPC
+	savedArtifact := artifact
+	savedSandboxed := sandboxed
+	savedDbgOn := dbgOn
+
+	childDepth++
+	defer func() {
+		childDepth--
+		progArgs = savedArgs
+		assets = savedAssets
+		dbgLines = savedDbgLines
+		dbgFuncs = savedDbgFuncs
+		dbgFrames = savedDbgFrames
+		dbgPC = savedDbgPC
+		artifact = savedArtifact
+		sandboxed = savedSandboxed
+		dbgOn = savedDbgOn
+		if r := recover(); r != nil {
+			if ce, ok := r.(childExit); ok {
+				rc = ce.code
+			} else {
+				panic(r)
+			}
+		}
+	}()
+
+	progArgs = childArgs
+	assets = map[string]string{}
+	artifact = capPolicy{}
+	dbgOn = false
+	childProg := load(data)
+	run(childProg)
+	return 0
 }
 
 // ── loading the .pyro ───────────────────────────────────
@@ -880,7 +1636,7 @@ func xorDecode(code []byte) {
 func lengthOf(v Value) int64 {
 	switch v.k {
 	case kStr:
-		return int64(len(v.s))
+		return int64(utf8.RuneCountInString(v.s))
 	case kArray:
 		return int64(len(*v.arr))
 	case kMap:
@@ -891,43 +1647,46 @@ func lengthOf(v Value) int64 {
 	}
 }
 
-func indexGet(cont, key Value) Value {
+func indexGet(cont, key Value) (Value, string) {
 	switch cont.k {
 	case kArray:
 		idx := key.i
 		if idx < 0 || idx >= int64(len(*cont.arr)) {
-			fatal(fmt.Sprintf("[Cryo Security] IndexError: index %d out of bounds (len=%d)", idx, len(*cont.arr)))
+			return vNull(), fmt.Sprintf("[Cryo Security] IndexError: index %d out of bounds (len=%d)", idx, len(*cont.arr))
 		}
-		return (*cont.arr)[idx]
+		return (*cont.arr)[idx], ""
 	case kMap:
 		if v, ok := cont.m[keyOf(key)]; ok {
-			return v
+			return v, ""
 		}
-		return vNull()
+		return vNull(), ""
 	case kStr:
-		idx := key.i
-		if idx < 0 || idx >= int64(len(cont.s)) {
-			fatal("[Cryo Security] IndexError: string index out of bounds")
+		ch, ok := utf8CharAt(cont.s, key.i)
+		if !ok {
+			return vNull(), "[Cryo Security] IndexError: string index out of bounds"
 		}
-		return vStr(string(cont.s[idx]))
+		return vStr(ch), ""
 	default:
 		fatal("indexing a non-indexable value")
-		return vNull()
+		return vNull(), ""
 	}
 }
 
-func indexSet(cont, key, val Value) {
+func indexSet(cont, key, val Value) string {
 	switch cont.k {
 	case kArray:
 		idx := key.i
 		if idx < 0 || idx >= int64(len(*cont.arr)) {
-			fatal(fmt.Sprintf("[Cryo Security] IndexError: index %d out of bounds", idx))
+			return fmt.Sprintf("[Cryo Security] IndexError: index %d out of bounds", idx)
 		}
 		(*cont.arr)[idx] = val
+		return ""
 	case kMap:
 		cont.m[keyOf(key)] = val
+		return ""
 	default:
 		fatal("indexed assignment on a non-indexable value")
+		return ""
 	}
 }
 
@@ -983,6 +1742,7 @@ const (
 	frameMax   = 4096  // mirrors `static Frame frames[4096]`   (main.c:57)
 	handlerMax = 4096  // mirrors `static Handler handlers[4096]` (main.c:59)
 	stackInit  = 256
+	localsInit = 512
 )
 
 // checkFrames / checkHandlers: the C VM's guards, in the C VM's shape.
@@ -1047,25 +1807,80 @@ func growStack(s []Value) []Value {
 	return out
 }
 
+func growLocals(s []Value, need int, frames []frame) []Value {
+	n := len(s)
+	if n == 0 {
+		n = localsInit
+	}
+	for n < need {
+		n *= 2
+	}
+	if n > localsMax {
+		n = localsMax
+	}
+	out := make([]Value, n)
+	copy(out, s)
+	for i := range frames {
+		b := frames[i].localsBase
+		frames[i].locals = out[b : b+len(frames[i].locals)]
+	}
+	return out
+}
+
 func run(p *Program) {
+	runEntryImpl(p, p.entryFn, nil, nil, false)
+}
+
+func runEntry(p *Program, entryFn int, initArgs []Value) Value {
+	return runEntryImpl(p, entryFn, initArgs, nil, false)
+}
+
+func runEntryImpl(p *Program, entryFn int, initArgs []Value, initGlobals []Value, isWorker bool) Value {
+	abort := func(msg string) {
+		if isWorker {
+			panic(threadPanic{msg: msg})
+		}
+		fatal(msg)
+	}
 	code := p.code
 	stack := make([]Value, stackInit)
 	sp := 0
+	// Pre-allocated flat locals pool (starts small in L1 cache, doubles on demand)
+	// eliminates per-call heap allocations during deep recursion.
+	localsPool := make([]Value, localsInit)
 
-	main := p.funcs[p.entryFn]
-	frames := []frame{{retpc: -1, locals: make([]Value, main.nlocals), fn: p.entryFn}}
+	main := p.funcs[entryFn]
+	checkLocals(0, int(main.nlocals))
+	if int(main.nlocals) > len(localsPool) {
+		localsPool = growLocals(localsPool, int(main.nlocals), nil)
+	}
+	frames := make([]frame, 1, 64)
+	frames[0] = frame{retpc: -1, locals: localsPool[0:main.nlocals], fn: entryFn, localsBase: 0}
+	curLocals := frames[0].locals
+	if len(initArgs) > 0 {
+		nCopy := len(initArgs)
+		if nCopy > len(curLocals) {
+			nCopy = len(curLocals)
+		}
+		copy(curLocals[:nCopy], initArgs[:nCopy])
+	}
 	pc := int(main.entry)
 
 	// Roadmap 11.1 — module state, shared by every frame. Grown on demand by
 	// opSETGLOBAL so the .pyro container needs no globals count and v3 files
 	// keep loading unchanged.
 	var globals []Value
+	if len(initGlobals) > 0 {
+		globals = initGlobals
+	}
 
-	// debug state accessible by fatal() (stack trace)
-	dbgLines = p.dbg
-	dbgFuncs = p.funcs
-	dbgFrames = &frames
-	dbgPC = &pc
+	// debug state accessible by fatal() (stack trace) — only on main thread
+	if !isWorker {
+		dbgLines = p.dbg
+		dbgFuncs = p.funcs
+		dbgFrames = &frames
+		dbgPC = &pc
+	}
 
 	// exception handlers stack (try/catch) — the running task's
 	var handlers []handler
@@ -1084,11 +1899,12 @@ func run(p *Program) {
 			sp = h.sp
 		}
 		frames = frames[:h.fp]
+		curLocals = frames[len(frames)-1].locals
 		// An exception can unwind several frames at once; without this the
 		// profile would keep charging time to a function that already returned.
 		profSet(frames[len(frames)-1].fn)
 		if h.slot != noSlot {
-			frames[len(frames)-1].locals[h.slot] = v
+			curLocals[h.slot] = v
 		}
 		pc = h.catchPC
 		return true
@@ -1102,9 +1918,12 @@ func run(p *Program) {
 	// was before concurrency existed, so a single-task program pays nothing.
 	tasks := []*task{{id: 0, awaiting: -1}}
 	cur := tasks[0]
-	save := func() { cur.stack, cur.sp, cur.frames, cur.pc, cur.handlers = stack, sp, frames, pc, handlers }
+	save := func() {
+		cur.stack, cur.sp, cur.localsPool, cur.frames, cur.pc, cur.handlers = stack, sp, localsPool, frames, pc, handlers
+	}
 	load := func() {
-		stack, sp, frames, pc, handlers = cur.stack, cur.sp, cur.frames, cur.pc, cur.handlers
+		stack, sp, localsPool, frames, pc, handlers = cur.stack, cur.sp, cur.localsPool, cur.frames, cur.pc, cur.handlers
+		curLocals = frames[len(frames)-1].locals
 		profSet(frames[len(frames)-1].fn)
 	}
 
@@ -1182,7 +2001,7 @@ func run(p *Program) {
 		// the part you were looking at.
 		if dbgOn {
 			if !dbg.before(pc, frames) {
-				return
+				return vNull()
 			}
 		}
 		// 13.4 — headroom for this instruction's pushes. One unsigned compare
@@ -1195,7 +2014,7 @@ func run(p *Program) {
 		pc++
 		switch op {
 		case opHALT:
-			return
+			return vNull()
 		case opCONST:
 			stack[sp] = p.consts[rd16()]
 			sp++
@@ -1211,16 +2030,12 @@ func run(p *Program) {
 		case opPOP:
 			sp--
 		case opLOAD:
-			stack[sp] = frames[len(frames)-1].locals[rd16()]
+			stack[sp] = curLocals[rd16()]
 			sp++
 		case opSTORE:
-			// rd16() advances pc, so the slot is read BEFORE the pop that
-			// feeds it — writing `locals[rd16()] = stack[sp-1]; sp--` would be
-			// the same order, but spelling the pop out first keeps every site
-			// in this switch reading the same way.
 			slot := rd16()
 			sp--
-			frames[len(frames)-1].locals[slot] = stack[sp]
+			curLocals[slot] = stack[sp]
 		case opGETGLOBAL:
 			i := int(rd16())
 			if i >= len(globals) {
@@ -1245,13 +2060,28 @@ func run(p *Program) {
 			opBAND, opBOR, opBXOR, opSHL, opSHR,
 			opEQ, opNE, opLT, opGT, opLE, opGE:
 			sp -= 2
-			stack[sp] = binOp(op, stack[sp], stack[sp+1])
+			res, errMsg := binOp(op, stack[sp], stack[sp+1])
+			if errMsg != "" {
+				if !raise(vStr(errMsg)) {
+					fatal(errMsg)
+				}
+				continue
+			}
+			stack[sp] = res
 			sp++
 		case opNEG:
 			a := stack[sp-1]
 			if a.k == kFloat {
 				stack[sp-1] = vFloat(-a.f)
 			} else {
+				if a.i == -1<<63 {
+					sp--
+					msg := "[Cryo Security] Overflow: integer negation"
+					if !raise(vStr(msg)) {
+						fatal(msg)
+					}
+					continue
+				}
 				stack[sp-1] = vInt(-a.i)
 			}
 		case opBNOT:
@@ -1278,14 +2108,23 @@ func run(p *Program) {
 			argc := int(code[pc])
 			pc++
 			fn := p.funcs[fi]
-			lbase := nextLocalsBase(frames)
-			checkLocals(lbase, int(fn.nlocals))
-			locals := make([]Value, fn.nlocals)
+			nloc := int(fn.nlocals)
+			top := &frames[len(frames)-1]
+			lbase := top.localsBase + len(top.locals)
+			checkLocals(lbase, nloc)
+			if lbase+nloc > len(localsPool) {
+				localsPool = growLocals(localsPool, lbase+nloc, frames)
+			}
+			locals := localsPool[lbase : lbase+nloc]
 			base := sp - argc
 			copy(locals, stack[base:sp])
+			if argc < nloc {
+				clear(locals[argc:nloc])
+			}
 			sp = base
 			checkFrames(len(frames))
 			frames = append(frames, frame{retpc: pc, locals: locals, fn: fi, localsBase: lbase})
+			curLocals = locals
 			profSet(fi)
 			pc = int(fn.entry)
 		case opPUSHFN:
@@ -1311,9 +2150,14 @@ func run(p *Program) {
 			}
 			fi := int(fnval.i)
 			fn := p.funcs[fi]
-			lbase := nextLocalsBase(frames)
-			checkLocals(lbase, int(fn.nlocals))
-			locals := make([]Value, fn.nlocals)
+			nloc := int(fn.nlocals)
+			top := &frames[len(frames)-1]
+			lbase := top.localsBase + len(top.locals)
+			checkLocals(lbase, nloc)
+			if lbase+nloc > len(localsPool) {
+				localsPool = growLocals(localsPool, lbase+nloc, frames)
+			}
+			locals := localsPool[lbase : lbase+nloc]
 			// captured values occupy the leading locals, then the arguments
 			ncap := 0
 			if fnval.arr != nil {
@@ -1321,9 +2165,13 @@ func run(p *Program) {
 				copy(locals, *fnval.arr)
 			}
 			copy(locals[ncap:], stack[base:sp])
+			if ncap+argc < nloc {
+				clear(locals[ncap+argc : nloc])
+			}
 			sp = base - 1 // drop the args and the fn value beneath them
 			checkFrames(len(frames))
 			frames = append(frames, frame{retpc: pc, locals: locals, fn: fi, localsBase: lbase})
+			curLocals = locals
 			profSet(fi)
 			pc = int(fn.entry)
 		case opRET:
@@ -1336,7 +2184,7 @@ func run(p *Program) {
 					// The main task returning ends the program, and any task
 					// still in flight is dropped — the same thing that happens
 					// to a goroutine when main returns on the go backend.
-					return
+					return ret
 				}
 				cur.done = true
 				cur.result = ret
@@ -1347,22 +2195,35 @@ func run(p *Program) {
 				load()
 				break
 			}
+			curLocals = frames[len(frames)-1].locals
 			profSet(frames[len(frames)-1].fn)
 			pc = fr.retpc
 			stack[sp] = ret
 			sp++
 		case opPRINT:
 			sp--
-			fmt.Println(stack[sp].String())
+			if activeOSThreads.Load() > 0 {
+				outMu.Lock()
+				fmt.Fprintln(outWriter, stack[sp].String())
+				outMu.Unlock()
+			} else {
+				fmt.Fprintln(outWriter, stack[sp].String())
+			}
 		case opPRINTLN:
-			fmt.Println()
+			if activeOSThreads.Load() > 0 {
+				outMu.Lock()
+				fmt.Fprintln(outWriter)
+				outMu.Unlock()
+			} else {
+				fmt.Fprintln(outWriter)
+			}
 		case opASSERT:
 			sp -= 2
 			cond := stack[sp+1]
 			msg := stack[sp]
 			if !cond.truthy() {
 				if !raise(vStr("[Cryo Assert] " + msg.String())) {
-					fatal("[Cryo Assert] " + msg.String())
+					abort("[Cryo Assert] " + msg.String())
 				}
 			}
 		case opTRYPUSH:
@@ -1379,7 +2240,7 @@ func run(p *Program) {
 			sp--
 			v := stack[sp]
 			if !raise(v) {
-				fatal("uncaught exception: " + v.String())
+				abort("uncaught exception: " + v.String())
 			}
 		case opCOALESCE:
 			sp -= 2
@@ -1414,11 +2275,23 @@ func run(p *Program) {
 			sp++
 		case opINDEX:
 			sp -= 2
-			stack[sp] = indexGet(stack[sp], stack[sp+1])
+			res, errMsg := indexGet(stack[sp], stack[sp+1])
+			if errMsg != "" {
+				if !raise(vStr(errMsg)) {
+					fatal(errMsg)
+				}
+				continue
+			}
+			stack[sp] = res
 			sp++
 		case opSETIDX:
 			sp -= 3
-			indexSet(stack[sp], stack[sp+1], stack[sp+2])
+			if errMsg := indexSet(stack[sp], stack[sp+1], stack[sp+2]); errMsg != "" {
+				if !raise(vStr(errMsg)) {
+					fatal(errMsg)
+				}
+				continue
+			}
 		case opLEN:
 			stack[sp-1] = vInt(lengthOf(stack[sp-1]))
 		case opAPPEND:
@@ -1461,19 +2334,22 @@ func run(p *Program) {
 			}
 			fi := int(fnval.i)
 			fn := p.funcs[fi]
-			locals := make([]Value, fn.nlocals)
+			ntCap := localsInit
+			if int(fn.nlocals) > ntCap {
+				ntCap = int(fn.nlocals)
+			}
+			ntPool := make([]Value, ntCap)
+			locals := ntPool[0:fn.nlocals]
 			if fnval.arr != nil {
 				copy(locals, *fnval.arr) // captured values lead the locals
 			}
 			nt := &task{
-				id: len(tasks),
-				// Its own operand stack, allocated here rather than left nil:
-				// with an index-based stack there is no append to grow one on
-				// first use, and load() would hand the interpreter a nil slice.
-				stack:    make([]Value, stackInit),
-				awaiting: -1,
-				frames:   []frame{{retpc: -1, locals: locals, fn: fi}},
-				pc:       int(fn.entry),
+				id:         len(tasks),
+				stack:      make([]Value, stackInit),
+				localsPool: ntPool,
+				awaiting:   -1,
+				frames:     []frame{{retpc: -1, locals: locals, fn: fi, localsBase: 0}},
+				pc:         int(fn.entry),
 			}
 			tasks = append(tasks, nt)
 			// The spawner keeps running: `spawn` fires work off, it does not
@@ -1534,6 +2410,23 @@ func run(p *Program) {
 				load()
 				break
 			}
+			if nid == 82 && argc == 1 {
+				stack[sp] = vInt(spawnOSThread(p, args[0], globals))
+				sp++
+				break
+			}
+			if nid == 83 && argc == 1 {
+				res, errMsg := joinOSThread(nativeInt(args[0]))
+				if errMsg != "" {
+					if !raise(vStr(errMsg)) {
+						abort(errMsg)
+					}
+					break
+				}
+				stack[sp] = res
+				sp++
+				break
+			}
 			stack[sp] = native(nid, args)
 			sp++
 		default:
@@ -1579,6 +2472,17 @@ func goToValue(x interface{}) Value {
 		return vNull()
 	case bool:
 		return vBool(t)
+	case json.Number:
+		s := string(t)
+		if !strings.ContainsAny(s, ".eE") {
+			if iv, err := t.Int64(); err == nil {
+				return vInt(iv)
+			}
+		}
+		if fv, err := t.Float64(); err == nil {
+			return vFloat(fv)
+		}
+		return vNull()
 	case float64:
 		if t == math.Trunc(t) && !math.IsInf(t, 0) {
 			return vInt(int64(t))
@@ -1736,24 +2640,17 @@ func native(id int, a []Value) Value {
 		return vStr(strings.TrimSpace(a[0].String()))
 	case 15: // contains
 		return vBool(strings.Contains(a[0].String(), a[1].String()))
-	case 16: // find -> index of the substring (or -1)
-		return vInt(int64(strings.Index(a[0].String(), a[1].String())))
+	case 16: // find -> character index of the substring (or -1)
+		s := a[0].String()
+		idx := strings.Index(s, a[1].String())
+		if idx < 0 {
+			return vInt(-1)
+		}
+		return vInt(int64(utf8.RuneCountInString(s[:idx])))
 	case 17: // replace(s, old, new) — all occurrences
 		return vStr(strings.ReplaceAll(a[0].String(), a[1].String(), a[2].String()))
-	case 18: // substr(s, start, n) — slice with safe bounds
-		s := a[0].String()
-		i, n := a[1].i, a[2].i
-		if i < 0 {
-			i = 0
-		}
-		if i > int64(len(s)) {
-			i = int64(len(s))
-		}
-		end := i + n
-		if n < 0 || end > int64(len(s)) {
-			end = int64(len(s))
-		}
-		return vStr(s[i:end])
+	case 18: // substr(s, start, n) — Unicode character slice with safe bounds (#30)
+		return vStr(utf8Substr(a[0].String(), a[1].i, a[2].i))
 	case 19: // split(s, sep) -> array of strings
 		parts := strings.Split(a[0].String(), a[1].String())
 		out := make([]Value, len(parts))
@@ -1780,9 +2677,11 @@ func native(id int, a []Value) Value {
 			fatal("json_encode: " + err.Error())
 		}
 		return vStr(string(b))
-	case 23: // json_decode(s) -> dynamic value (map/array/scalar)
+	case 23: // json_decode(s) -> dynamic value (map/array/scalar), lossless int64
 		var raw interface{}
-		if err := json.Unmarshal([]byte(a[0].String()), &raw); err != nil {
+		dec := json.NewDecoder(strings.NewReader(a[0].String()))
+		dec.UseNumber()
+		if err := dec.Decode(&raw); err != nil {
 			fatal("[Cryo] json_decode: invalid JSON: " + err.Error())
 		}
 		return goToValue(raw)
@@ -1923,19 +2822,7 @@ func native(id int, a []Value) Value {
 		// Polymorphic over array|string so `xs[a..b]` and `s[a..b]` can lower to
 		// the SAME call — the parser cannot know the operand's type (10.9).
 		if a[0].k == kStr {
-			s := a[0].s
-			n := int64(len(s))
-			start, end := nativeInt(a[1]), nativeInt(a[2])
-			if start < 0 {
-				start = 0
-			}
-			if end > n {
-				end = n
-			}
-			if start > end {
-				start = end
-			}
-			return vStr(s[start:end])
+			return vStr(utf8CharSlice(a[0].s, nativeInt(a[1]), nativeInt(a[2])))
 		}
 		if a[0].k != kArray {
 			fatal("slice() expects an array or a string")
@@ -2267,121 +3154,259 @@ func native(id int, a []Value) Value {
 			out[i] = vStr(n)
 		}
 		return vArr(out)
+	// ── Phase 16 / B2 (L-04) & B3 (L-03): crypto + append_file ──
+	case 69: // sha256(s) -> lowercase hex string
+		h := sha256.Sum256([]byte(a[0].String()))
+		return vStr(hex.EncodeToString(h[:]))
+	case 70: // hmac_sha256(key, msg) -> lowercase hex string
+		mac := hmac.New(sha256.New, []byte(a[0].String()))
+		mac.Write([]byte(a[1].String()))
+		return vStr(hex.EncodeToString(mac.Sum(nil)))
+	case 71: // random_token(n) -> 2*n lowercase hex chars from CSPRNG
+		n := int(a[0].i)
+		if a[0].k == kFloat {
+			n = int(a[0].f)
+		}
+		if n <= 0 {
+			return vStr("")
+		}
+		buf := make([]byte, n)
+		if _, err := rand.Read(buf); err != nil {
+			fatal("random_token: OS CSPRNG failed: " + err.Error())
+		}
+		return vStr(hex.EncodeToString(buf))
+	case 72: // append_file(path, text) -> bool
+		path := a[0].String()
+		capFS(false, path, "append_file()")
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		if err != nil {
+			return vBool(false)
+		}
+		_, werr := f.WriteString(a[1].String())
+		cerr := f.Close()
+		return vBool(werr == nil && cerr == nil)
+	case 73: // typeof(v) -> string ("null"|"bool"|"int"|"number"|"string"|"array"|"map"|"fn")
+		switch a[0].k {
+		case kNull:
+			return vStr("null")
+		case kBool:
+			return vStr("bool")
+		case kInt:
+			return vStr("int")
+		case kFloat:
+			return vStr("number")
+		case kStr:
+			return vStr("string")
+		case kArray:
+			return vStr("array")
+		case kMap:
+			return vStr("map")
+		case kFunc:
+			return vStr("fn")
+		default:
+			return vStr("unknown")
+		}
+	case 74: // byte_len(s) -> UTF-8 byte length (#30)
+		return vInt(int64(len(a[0].String())))
+	case 75: // read_bytes(path) -> int[] (unsigned byte values 0..255; empty on error)
+		path := a[0].String()
+		capFS(true, path, "read_bytes()")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return vArr([]Value{})
+		}
+		out := make([]Value, len(raw))
+		for i, b := range raw {
+			out[i] = vInt(int64(b))
+		}
+		return vArr(out)
+	case 76: // self_exe() -> string (absolute path of current executable)
+		exe, err := os.Executable()
+		if err != nil {
+			return vStr("")
+		}
+		return vStr(exe)
+	case 77: // run_pyro(path, args) -> int (0 on success, 1 on error)
+		path := a[0].String()
+		capFS(true, path, "run_pyro()")
+		var cargs []string
+		if len(a) > 1 && a[1].k == kArray && a[1].arr != nil {
+			cargs = make([]string, len(*a[1].arr))
+			for i, v := range *a[1].arr {
+				cargs[i] = v.String()
+			}
+		}
+		return vInt(runChildPyro(path, cargs))
+	case 78: // pyro_run_capture(path, args, force_sandbox) -> map
+		path := a[0].String()
+		capFS(true, path, "pyro_run_capture()")
+		var cargs []string
+		if len(a) > 1 && a[1].k == kArray && a[1].arr != nil {
+			cargs = make([]string, len(*a[1].arr))
+			for i, v := range *a[1].arr {
+				cargs[i] = v.String()
+			}
+		}
+		forceSb := len(a) > 2 && a[2].truthy()
+		return runChildCaptured(path, cargs, forceSb)
+	case 79: // pyro_call(path, fn_name, fn_args, force_sandbox) -> map
+		path := a[0].String()
+		capFS(true, path, "pyro_call()")
+		fnName := a[1].String()
+		var fnArgs []Value
+		if len(a) > 2 && a[2].k == kArray && a[2].arr != nil {
+			fnArgs = make([]Value, len(*a[2].arr))
+			copy(fnArgs, *a[2].arr)
+		}
+		forceSb := len(a) > 3 && a[3].truthy()
+		return callChildCaptured(path, fnName, fnArgs, forceSb)
+	case 80: // polyglot_exec(lang, code, input_json) -> map
+		return runPolyglotExec(a[0].String(), a[1].String(), a[2].String())
+	// ── Phase 19: OS multi-threading, channels, mutexes & atomics ──
+	case 81: // cpu_count() -> int
+		return vInt(int64(runtime.NumCPU()))
+	case 84: // chan_new(capacity) -> int
+		return vInt(chanNew(nativeInt(a[0])))
+	case 85: // chan_send(ch, val) -> bool
+		return vBool(chanSend(nativeInt(a[0]), a[1]))
+	case 86: // chan_recv(ch) -> any
+		return chanRecv(nativeInt(a[0]))
+	case 87: // chan_try_recv(ch) -> map {ok, value, closed}
+		return chanTryRecv(nativeInt(a[0]))
+	case 88: // chan_close(ch) -> null
+		chanClose(nativeInt(a[0]))
+		return vNull()
+	case 89: // mutex_new() -> int
+		return vInt(mutexNew())
+	case 90: // mutex_lock(m) -> null
+		mutexLock(nativeInt(a[0]))
+		return vNull()
+	case 91: // mutex_unlock(m) -> null
+		mutexUnlock(nativeInt(a[0]))
+		return vNull()
+	case 92: // atomic_new(init) -> int
+		return vInt(atomicNew(nativeInt(a[0])))
+	case 93: // atomic_load(a) -> int
+		return vInt(atomicLoad(nativeInt(a[0])))
+	case 94: // atomic_store(a, val) -> null
+		atomicStore(nativeInt(a[0]), nativeInt(a[1]))
+		return vNull()
+	case 95: // atomic_add(a, delta) -> int (returns new value)
+		return vInt(atomicAdd(nativeInt(a[0]), nativeInt(a[1])))
+	case 96: // atomic_cas(a, old, new) -> bool
+		return vBool(atomicCAS(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2])))
 
 	}
 	fatal(fmt.Sprintf("unknown native builtin: id=%d", id))
 	return vNull()
 }
 
-func binOp(op byte, a, b Value) Value {
+func binOp(op byte, a, b Value) (Value, string) {
 	if op == opADD && (a.k == kStr || b.k == kStr) {
-		return vStr(a.String() + b.String())
+		return vStr(a.String() + b.String()), ""
 	}
 	if op == opEQ || op == opNE {
 		eq := valueEq(a, b)
 		if op == opNE {
 			eq = !eq
 		}
-		return vBool(eq)
+		return vBool(eq), ""
 	}
 	if a.k == kStr || b.k == kStr {
 		switch op {
 		case opLT:
-			return vBool(a.String() < b.String())
+			return vBool(a.String() < b.String()), ""
 		case opGT:
-			return vBool(a.String() > b.String())
+			return vBool(a.String() > b.String()), ""
 		case opLE:
-			return vBool(a.String() <= b.String())
+			return vBool(a.String() <= b.String()), ""
 		case opGE:
-			return vBool(a.String() >= b.String())
+			return vBool(a.String() >= b.String()), ""
 		}
 	}
 	if a.k == kFloat || b.k == kFloat {
 		x, y := a.asFloat(), b.asFloat()
 		switch op {
 		case opADD:
-			return vFloat(x + y)
+			return vFloat(x + y), ""
 		case opSUB:
-			return vFloat(x - y)
+			return vFloat(x - y), ""
 		case opMUL:
-			return vFloat(x * y)
+			return vFloat(x * y), ""
 		case opDIV:
-			return vFloat(x / y)
+			return vFloat(x / y), ""
 		case opMOD:
-			return vFloat(math.Mod(x, y))
+			return vFloat(math.Mod(x, y)), ""
 		case opLT:
-			return vBool(x < y)
+			return vBool(x < y), ""
 		case opGT:
-			return vBool(x > y)
+			return vBool(x > y), ""
 		case opLE:
-			return vBool(x <= y)
+			return vBool(x <= y), ""
 		case opGE:
-			return vBool(x >= y)
+			return vBool(x >= y), ""
 		}
 	}
 	x, y := a.i, b.i
 	switch op {
-	// `+ - *` abort on overflow (PYRO_RUNTIME.md: "fail-fast"), with the same
-	// message the go and c backends print. They used to wrap silently, so the
-	// same program printed a wrong number here and panicked there.
 	case opADD:
 		s := x + y
 		if (y > 0 && s < x) || (y < 0 && s > x) {
-			fatal("[Cryo Security] Overflow: integer addition")
+			return vNull(), "[Cryo Security] Overflow: integer addition"
 		}
-		return vInt(s)
+		return vInt(s), ""
 	case opSUB:
 		s := x - y
 		if (y < 0 && s < x) || (y > 0 && s > x) {
-			fatal("[Cryo Security] Overflow: integer subtraction")
+			return vNull(), "[Cryo Security] Overflow: integer subtraction"
 		}
-		return vInt(s)
+		return vInt(s), ""
 	case opMUL:
 		if x == 0 || y == 0 {
-			return vInt(0)
+			return vInt(0), ""
 		}
 		s := x * y
 		if (x == -1 && y == -1<<63) || (y == -1 && x == -1<<63) || s/y != x {
-			fatal("[Cryo Security] Overflow: integer multiplication")
+			return vNull(), "[Cryo Security] Overflow: integer multiplication"
 		}
-		return vInt(s)
+		return vInt(s), ""
 	case opDIV:
 		if y == 0 {
-			fatal("[Cryo Security] DivByZero: integer division")
+			return vNull(), "[Cryo Security] DivByZero: integer division"
 		}
 		if x == -1<<63 && y == -1 {
-			fatal("[Cryo Security] Overflow: INT64_MIN / -1")
+			return vNull(), "[Cryo Security] Overflow: INT64_MIN / -1"
 		}
-		return vInt(x / y)
+		return vInt(x / y), ""
 	case opMOD:
 		if y == 0 {
-			fatal("[Cryo Security] DivByZero: modulo")
+			return vNull(), "[Cryo Security] DivByZero: modulo"
 		}
 		if x == -1<<63 && y == -1 {
-			return vInt(0) // INT64_MIN % -1 = 0 (well-defined); only division overflows
+			return vInt(0), ""
 		}
-		return vInt(x % y)
+		return vInt(x % y), ""
 	case opBAND:
-		return vInt(x & y)
+		return vInt(x & y), ""
 	case opBOR:
-		return vInt(x | y)
+		return vInt(x | y), ""
 	case opBXOR:
-		return vInt(x ^ y)
+		return vInt(x ^ y), ""
 	case opSHL:
-		return vInt(x << uint(y))
+		return vInt(x << uint(y)), ""
 	case opSHR:
-		return vInt(x >> uint(y))
+		return vInt(x >> uint(y)), ""
 	case opLT:
-		return vBool(x < y)
+		return vBool(x < y), ""
 	case opGT:
-		return vBool(x > y)
+		return vBool(x > y), ""
 	case opLE:
-		return vBool(x <= y)
+		return vBool(x <= y), ""
 	case opGE:
-		return vBool(x >= y)
+		return vBool(x >= y), ""
 	}
 	fatal("invalid opcode in bytecode")
-	return vNull()
+	return vNull(), ""
 }
 
 func sameMap(m1, m2 map[any]Value) bool {
@@ -2439,6 +3464,77 @@ var cpuProfPath string
 // (profStop already exists in profile.go for the 11.25 sampler.)
 var cpuStop func()
 
+// ── a VM that carries its own program (14.x: independence) ──
+//
+// The VM binary already needed nothing but the operating system's own DLLs —
+// no Go, no C, no Python — but it had no way to carry the program, so running
+// anything meant shipping `pyrovm.exe` plus a `.pyro` plus, in practice, the
+// Python CLI that produced it.
+//
+// `pyro bundle` copies this binary and appends the bytecode followed by a
+// 16-byte trailer: an 8-byte big-endian length, then the magic below. The
+// result is ONE executable that runs on a machine with no toolchain of any
+// kind installed.
+//
+// THE TRAILER IS AT THE VERY END so detection is a single read at a known
+// offset, and so appending leaves the original PE image untouched — Windows
+// ignores trailing bytes after the sections, which is what makes this work
+// without a linker.
+//
+// Format, so the C VM can read exactly the same bundles:
+//
+//	[ … PE image … ][ bytecode (n bytes) ][ uint64be n ][ "PYROBND1" ]
+const bundleMagic = "PYROBND1"
+
+// embeddedProgram returns the bundled bytecode, or nil when this is a plain
+// VM. A trailer that is present but inconsistent is a HARD ERROR rather than
+// a fall-through to "plain VM": a truncated bundle would otherwise silently
+// start asking for a file argument, and the operator would be told the
+// command line is wrong when the executable is.
+func embeddedProgram() []byte {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil
+	}
+	f, err := os.Open(exe)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	trailer := int64(8 + len(bundleMagic))
+	if err != nil || st.Size() < trailer {
+		return nil
+	}
+	tail := make([]byte, trailer)
+	if _, err := f.ReadAt(tail, st.Size()-trailer); err != nil {
+		return nil
+	}
+	if string(tail[8:]) != bundleMagic {
+		return nil // a plain VM, which is not an error
+	}
+	n := int64(binary.BigEndian.Uint64(tail[:8]))
+	if n <= 0 || n > st.Size()-trailer {
+		fatal("this executable carries a corrupt bundle: it claims " +
+			strconv.FormatInt(n, 10) + " bytes of bytecode but only " +
+			strconv.FormatInt(st.Size()-trailer, 10) + " are available")
+	}
+	payload := make([]byte, n)
+	if _, err := f.ReadAt(payload, st.Size()-trailer-n); err != nil {
+		fatal("this executable carries an unreadable bundle: " + err.Error())
+	}
+	// Check the bytecode magic HERE rather than letting load() do it. A
+	// length that happens to fit but points at the wrong bytes would
+	// otherwise be reported as "invalid .pyro file (magic)" — and for a
+	// bundled executable there is no .pyro file, so that sends the
+	// operator looking for one.
+	if len(payload) < 4 || string(payload[0:4]) != "PYRO" {
+		fatal("this executable carries a corrupt bundle: the payload is " +
+			"not Pyro bytecode")
+	}
+	return payload
+}
+
 func main() {
 	if p := os.Getenv("PYRO_CPUPROFILE"); p != "" {
 		cpuProfPath = p
@@ -2449,7 +3545,19 @@ func main() {
 	source := ""
 	keySpec := ""
 	debugging := false
-	for len(args) > 0 && strings.HasPrefix(args[0], "--") {
+	// A BUNDLED executable parses NO options from the command line.
+	// With the program inside the binary there is no file argument to
+	// separate the VM's flags from the program's, so every argument has
+	// to belong to the program: `emp.exe --porta 8080` must reach args()
+	// intact. The first test of this did exactly that and the VM
+	// rejected --porta as its own unknown option.
+	//
+	// VM settings still arrive through the ENVIRONMENT, where they
+	// already could: PYRO_SANDBOX, PYRO_POLICY, PYRO_KEY / PYRO_KEY_FILE
+	// and PYRO_CPUPROFILE. That is the only split that works once the
+	// delimiter is gone.
+	embedded := embeddedProgram()
+	for embedded == nil && len(args) > 0 && strings.HasPrefix(args[0], "--") {
 		a := args[0]
 		args = args[1:]
 		val := ""
@@ -2493,15 +3601,29 @@ func main() {
 			fatal("unknown option " + a + "\n" + usage)
 		}
 	}
-	if len(args) < 1 {
-		fatal(usage)
-	}
-	// Before the file is read: a configured key decides whether we are willing
-	// to run it at all (11.14).
+	// Before the program is read: a configured key decides whether we are
+	// willing to run it at all (11.14). That applies to a bundled program
+	// exactly as it does to a file — a signature check that could be
+	// sidestepped by appending the bytecode instead of passing it would not
+	// be a signature check.
 	loadSigningKey(keySpec)
-	data, err := os.ReadFile(args[0])
-	if err != nil {
-		fatal("could not read: " + err.Error())
+	var data []byte
+	if embedded != nil {
+		// A bundled executable takes NO file argument, so every argument on
+		// the command line belongs to the program. `emp.exe --porta 8080`
+		// must reach args() intact rather than being read as a path.
+		data = embedded
+		progArgs = args
+	} else {
+		if len(args) < 1 {
+			fatal(usage)
+		}
+		var err error
+		data, err = os.ReadFile(args[0])
+		if err != nil {
+			fatal("could not read: " + err.Error())
+		}
+		progArgs = args[1:] // exposed to the program via the args() native
 	}
 	if spec := os.Getenv("PYRO_POLICY"); spec != "" {
 		// A policy implies the sandbox: deny by default, grant what is listed.
@@ -2511,7 +3633,9 @@ func main() {
 	if os.Getenv("PYRO_SANDBOX") == "1" {
 		sandboxed = true
 	}
-	progArgs = args[1:] // exposed to the program via the args() native
+	// progArgs was set above, where the program was chosen: a BUNDLED
+	// executable consumes no file argument, so re-slicing here would eat
+	// the program's first real argument.
 	prog := load(data)
 	if debugging {
 		if len(prog.dbg) == 0 {

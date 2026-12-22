@@ -112,6 +112,15 @@ and the AOT), and the self-hosted generator (`nativeId` in
 | | | | | 28 | `read_file` |
 | | | | | 29 | `args` |
 | | | | | 30 | `http_serve` |
+| 31–51 | stdlib math/str/coll/time/rng | 52–68 | HTTP server, FS, URL, assets | 69–74 | crypto, `append_file`, `typeof`, `byte_len` |
+| 75 | `read_bytes` | 76 | `self_exe` | 77 | `run_pyro` |
+| 78 | `pyro_run_capture` | 79 | `pyro_call` | 80 | `polyglot_exec` |
+| 81 | `cpu_count` | 82 | `thread_spawn` | 83 | `thread_join` |
+| 84 | `chan_new` | 85 | `chan_send` | 86 | `chan_recv` |
+| 87 | `chan_try_recv` | 88 | `chan_close` | 89 | `mutex_new` |
+| 90 | `mutex_lock` | 91 | `mutex_unlock` | 92 | `atomic_new` |
+| 93 | `atomic_load` | 94 | `atomic_store` | 95 | `atomic_add` |
+| 96 | `atomic_cas` | | | | |
 
 Enums generate no code: each member (`Nivel_ALTO`) becomes an integer constant at
 compile time.

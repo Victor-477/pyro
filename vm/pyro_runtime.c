@@ -346,12 +346,27 @@ void rc_array_push(RcArray* a, Value v) {
     retain_value(v);
 }
 
+static PyroFaultHandler g_pyro_fault_handler = NULL;
+static PyroRunHook g_run_hook = NULL;
+
+void pyro_set_fault_handler(PyroFaultHandler fn) {
+    g_pyro_fault_handler = fn;
+}
+
+void pyro_set_run_hook(PyroRunHook fn) {
+    g_run_hook = fn;
+}
+
+void pyro_fault(const char* msg) {
+    if (g_pyro_fault_handler) g_pyro_fault_handler(msg);
+    fatal(msg);
+}
+
 Value rc_array_get(RcArray* a, int64_t idx) {
     if (idx < 0 || idx >= a->length) {
-        // parity with the Go VM: fail-fast (uncatchable), same message
         char err[128];
         sprintf(err, "[Cryo Security] IndexError: index %lld out of bounds (len=%lld)", (long long)idx, (long long)a->length);
-        fatal(err);
+        pyro_fault(err);
         return val_null();
     }
     return a->data[idx];
@@ -361,7 +376,7 @@ void rc_array_set(RcArray* a, int64_t idx, Value v) {
     if (idx < 0 || idx >= a->length) {
         char err[128];
         sprintf(err, "[Cryo Security] IndexError: index %lld out of bounds", (long long)idx);
-        fatal(err);
+        pyro_fault(err);
         return;
     }
     release_value(a->data[idx]);
@@ -533,8 +548,65 @@ double value_as_float(Value v) {
     return (double)v.as.i;
 }
 
+static inline int64_t pyro_utf8_step(const char* s, int64_t len, int64_t pos) {
+    unsigned char c = (unsigned char)s[pos];
+    if (c < 0x80) return 1;
+    int64_t n = 1;
+    if      ((c & 0xE0) == 0xC0) n = 2;
+    else if ((c & 0xF0) == 0xE0) n = 3;
+    else if ((c & 0xF8) == 0xF0) n = 4;
+    if (pos + n > len) n = 1;
+    return n;
+}
+
+static int64_t pyro_utf8_char_len(const char* s, int64_t len) {
+    int64_t count = 0;
+    for (int64_t i = 0; i < len; ) {
+        i += pyro_utf8_step(s, len, i);
+        count++;
+    }
+    return count;
+}
+
+static bool pyro_utf8_char_at(const char* s, int64_t len, int64_t idx, int64_t* out_pos, int64_t* out_sz) {
+    if (idx < 0) return false;
+    if (idx < len) {
+        bool ascii = true;
+        for (int64_t j = 0; j <= idx; j++) {
+            if ((unsigned char)s[j] >= 0x80) { ascii = false; break; }
+        }
+        if (ascii) { *out_pos = idx; *out_sz = 1; return true; }
+    }
+    int64_t ci = 0;
+    for (int64_t bp = 0; bp < len; ) {
+        int64_t sz = pyro_utf8_step(s, len, bp);
+        if (ci == idx) { *out_pos = bp; *out_sz = sz; return true; }
+        bp += sz;
+        ci++;
+    }
+    return false;
+}
+
+static void pyro_utf8_substr_bounds(const char* s, int64_t len, int64_t start, int64_t n, int64_t* out_bs, int64_t* out_be) {
+    if (start < 0) start = 0;
+    if (n == 0) { *out_bs = 0; *out_be = 0; return; }
+    int64_t bs = len, be = len, ci = 0, taken = 0;
+    bool started = false;
+    for (int64_t bp = 0; bp < len; ) {
+        if (!started && ci == start) { bs = bp; started = true; if (n < 0) { be = len; break; } }
+        if (started && n > 0) {
+            if (taken == n) { be = bp; break; }
+            taken++;
+        }
+        bp += pyro_utf8_step(s, len, bp);
+        ci++;
+    }
+    if (!started || bs >= be) { *out_bs = 0; *out_be = 0; return; }
+    *out_bs = bs; *out_be = be;
+}
+
 int64_t value_length(Value v) {
-    if (v.kind == VAL_STR && v.as.str) return v.as.str->length;
+    if (v.kind == VAL_STR && v.as.str) return pyro_utf8_char_len(v.as.str->chars, v.as.str->length);
     if (v.kind == VAL_ARRAY && v.as.arr) return v.as.arr->length;
     if (v.kind == VAL_MAP && v.as.map) return v.as.map->size;
     return 0;
@@ -557,13 +629,12 @@ Value index_get(Value cont, Value key) {
     }
     if (cont.kind == VAL_STR) {
         int64_t idx = key.as.i;
-        if (idx < 0 || idx >= cont.as.str->length) {
-            // parity with the Go VM: fail-fast, same message
-            fatal("[Cryo Security] IndexError: string index out of bounds");
+        int64_t bp = 0, sz = 0;
+        if (!pyro_utf8_char_at(cont.as.str->chars, cont.as.str->length, idx, &bp, &sz)) {
+            pyro_fault("[Cryo Security] IndexError: string index out of bounds");
             return val_null();
         }
-        char ch = cont.as.str->chars[idx];
-        return val_str(&ch, 1);
+        return val_str(cont.as.str->chars + bp, sz);
     }
     fatal("indexing a non-indexable value");
     return val_null();
@@ -771,6 +842,39 @@ Value parse_json_string(const char** p) {
             if (ec == 'n') c = '\n';
             else if (ec == 'r') c = '\r';
             else if (ec == 't') c = '\t';
+            else if (ec == 'b') c = '\b';
+            else if (ec == 'f') c = '\f';
+            else if (ec == 'u') {
+                unsigned int cp = 0; int ok = 1;
+                for (int k = 1; k <= 4; k++) {
+                    char hc = (*p)[k];
+                    int hv = (hc >= '0' && hc <= '9') ? (hc - '0') : (hc >= 'a' && hc <= 'f') ? (hc - 'a' + 10) : (hc >= 'A' && hc <= 'F') ? (hc - 'A' + 10) : -1;
+                    if (hv < 0) { ok = 0; break; }
+                    cp = (cp << 4) | (unsigned int)hv;
+                }
+                if (ok) {
+                    *p += 4;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && (*p)[1] == '\\' && (*p)[2] == 'u') {
+                        unsigned int lo = 0; int ok2 = 1;
+                        for (int k = 3; k <= 6; k++) {
+                            char hc = (*p)[k];
+                            int hv = (hc >= '0' && hc <= '9') ? (hc - '0') : (hc >= 'a' && hc <= 'f') ? (hc - 'a' + 10) : (hc >= 'A' && hc <= 'F') ? (hc - 'A' + 10) : -1;
+                            if (hv < 0) { ok2 = 0; break; }
+                            lo = (lo << 4) | (unsigned int)hv;
+                        }
+                        if (ok2 && lo >= 0xDC00 && lo <= 0xDFFF) {
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                            *p += 6;
+                        }
+                    }
+                    if (length + 5 >= capacity) { capacity = (capacity + 8) * 2; buf = realloc(buf, capacity); }
+                    if (cp < 0x80) { buf[length++] = (char)cp; }
+                    else if (cp < 0x800) { buf[length++] = (char)(0xC0 | (cp >> 6)); buf[length++] = (char)(0x80 | (cp & 0x3F)); }
+                    else if (cp < 0x10000) { buf[length++] = (char)(0xE0 | (cp >> 12)); buf[length++] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[length++] = (char)(0x80 | (cp & 0x3F)); }
+                    else { buf[length++] = (char)(0xF0 | (cp >> 18)); buf[length++] = (char)(0x80 | ((cp >> 12) & 0x3F)); buf[length++] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[length++] = (char)(0x80 | (cp & 0x3F)); }
+                    (*p)++; continue;
+                }
+            }
             else if (ec == '"' || ec == '\\' || ec == '/') c = ec;
         }
         if (length + 1 >= capacity) {
@@ -1870,6 +1974,14 @@ void pyro_asset_add(char* name, char* data, int64_t len) {
 // The POSIX build is untouched: there a path is bytes and fopen already
 // takes UTF-8.
 #ifdef _WIN32
+static char* pyro_utf8(const wchar_t* w) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (n <= 0) return NULL;
+    char* s = (char*)malloc((size_t)n);
+    if (!s) return NULL;
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL) <= 0) { free(s); return NULL; }
+    return s;
+}
 static wchar_t* pyro_wpath(const char* s) {
     int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
     if (n <= 0) return NULL;
@@ -2224,25 +2336,29 @@ static int64_t pyro_get_mono_ms(void) {
     return pyro_get_now_ms() - g_c_start_ms;
 }
 
-// native_pad: pad_start/pad_end with JS padStart/padEnd semantics — the pad
-// string is repeated and truncated to fill exactly (width-len) bytes. Caller frees.
+// native_pad: pad_start/pad_end with Unicode character counting (#30). Caller frees.
 static char* native_pad(const char* s, int width, const char* pad, bool at_start) {
     size_t sl = strlen(s), pl = strlen(pad);
-    if ((int)sl >= width || pl == 0) {
+    int64_t sc = pyro_utf8_char_len(s, (int64_t)sl);
+    int64_t pc = pyro_utf8_char_len(pad, (int64_t)pl);
+    if (sc >= width || pc == 0) {
         char* out = (char*)malloc(sl + 1);
         memcpy(out, s, sl + 1);
         return out;
     }
-    size_t need = (size_t)width - sl;
-    char* out = (char*)malloc(need + sl + 1);
-    if (at_start) {
-        for (size_t i = 0; i < need; i++) out[i] = pad[i % pl];
-        memcpy(out + need, s, sl);
-    } else {
-        memcpy(out, s, sl);
-        for (size_t i = 0; i < need; i++) out[sl + i] = pad[i % pl];
-    }
-    out[need + sl] = '\0';
+    int64_t need = (int64_t)width - sc;
+    int64_t full = need / pc;
+    int64_t rem = need % pc;
+    int64_t rem_bs = 0, rem_be = 0;
+    if (rem > 0) pyro_utf8_substr_bounds(pad, (int64_t)pl, 0, rem, &rem_bs, &rem_be);
+    size_t fill_bytes = (size_t)full * pl + (size_t)(rem_be - rem_bs);
+    char* out = (char*)malloc(fill_bytes + sl + 1);
+    size_t pos = 0;
+    if (!at_start) { memcpy(out + pos, s, sl); pos += sl; }
+    for (int64_t i = 0; i < full; i++) { memcpy(out + pos, pad, pl); pos += pl; }
+    if (rem_be > rem_bs) { memcpy(out + pos, pad + rem_bs, (size_t)(rem_be - rem_bs)); pos += (size_t)(rem_be - rem_bs); }
+    if (at_start) { memcpy(out + pos, s, sl); pos += sl; }
+    out[pos] = '\0';
     return out;
 }
 
@@ -2260,6 +2376,84 @@ static bool native_less(Value a, Value b) {
 }
 
 // ── Native Builtins ──────────────────────────────────────────
+/* ── Phase 16 / B2 (L-04): standalone FIPS 180-4 SHA-256 & RFC 4231 HMAC-SHA256 ── */
+static const uint32_t _pyro_sha256_k[64] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
+static inline uint32_t _pyro_rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+static void _pyro_sha256_transform(uint32_t st[8], const unsigned char blk[64]) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++)
+        w[i] = ((uint32_t)blk[i*4]<<24)|((uint32_t)blk[i*4+1]<<16)|((uint32_t)blk[i*4+2]<<8)|((uint32_t)blk[i*4+3]);
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = _pyro_rotr32(w[i-15],7) ^ _pyro_rotr32(w[i-15],18) ^ (w[i-15] >> 3);
+        uint32_t s1 = _pyro_rotr32(w[i-2],17) ^ _pyro_rotr32(w[i-2],19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a=st[0],b=st[1],c=st[2],d=st[3],e=st[4],f=st[5],g=st[6],h=st[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = _pyro_rotr32(e,6) ^ _pyro_rotr32(e,11) ^ _pyro_rotr32(e,25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + _pyro_sha256_k[i] + w[i];
+        uint32_t S0 = _pyro_rotr32(a,2) ^ _pyro_rotr32(a,13) ^ _pyro_rotr32(a,22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+    }
+    st[0]+=a; st[1]+=b; st[2]+=c; st[3]+=d; st[4]+=e; st[5]+=f; st[6]+=g; st[7]+=h;
+}
+static void _pyro_sha256_raw(const unsigned char* data, size_t len, unsigned char out[32]) {
+    uint32_t st[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
+    unsigned char buf[64];
+    size_t i = 0;
+    while (len - i >= 64) { _pyro_sha256_transform(st, data + i); i += 64; }
+    size_t rem = len - i;
+    memcpy(buf, data + i, rem);
+    buf[rem++] = 0x80;
+    if (rem > 56) { memset(buf + rem, 0, 64 - rem); _pyro_sha256_transform(st, buf); rem = 0; }
+    memset(buf + rem, 0, 56 - rem);
+    uint64_t bitlen = (uint64_t)len * 8ULL;
+    for (int j = 0; j < 8; j++) buf[56 + j] = (unsigned char)(bitlen >> (56 - j * 8));
+    _pyro_sha256_transform(st, buf);
+    for (int j = 0; j < 8; j++) {
+        out[j*4]   = (unsigned char)(st[j] >> 24);
+        out[j*4+1] = (unsigned char)(st[j] >> 16);
+        out[j*4+2] = (unsigned char)(st[j] >> 8);
+        out[j*4+3] = (unsigned char)(st[j]);
+    }
+}
+static void _pyro_hex_encode(const unsigned char* src, size_t n, char* dst) {
+    static const char hx[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        dst[i*2]   = hx[src[i] >> 4];
+        dst[i*2+1] = hx[src[i] & 0x0F];
+    }
+    dst[n*2] = '\0';
+}
+static void _pyro_hmac_sha256_raw(const unsigned char* key, size_t klen,
+                                  const unsigned char* msg, size_t mlen, unsigned char out[32]) {
+    unsigned char kblk[64];
+    memset(kblk, 0, 64);
+    if (klen > 64) { _pyro_sha256_raw(key, klen, kblk); } else { memcpy(kblk, key, klen); }
+    unsigned char* inner = (unsigned char*)malloc(64 + mlen);
+    for (int i = 0; i < 64; i++) inner[i] = kblk[i] ^ 0x36;
+    if (mlen > 0) memcpy(inner + 64, msg, mlen);
+    unsigned char ihash[32];
+    _pyro_sha256_raw(inner, 64 + mlen, ihash);
+    free(inner);
+    unsigned char outer[96];
+    for (int i = 0; i < 64; i++) outer[i] = kblk[i] ^ 0x5c;
+    memcpy(outer + 64, ihash, 32);
+    _pyro_sha256_raw(outer, 96, out);
+}
+
 Value native(int id, Value* a, int argc) {
     switch (id) {
         case 0: // sqrt
@@ -2371,7 +2565,27 @@ Value native(int id, Value* a, int argc) {
         case 12: // upper
             {
                 char* s = value_to_string(a[0]);
-                for (int i = 0; s[i]; i++) s[i] = toupper((unsigned char)s[i]);
+                size_t len = strlen(s);
+                char* out = (char*)malloc(len * 2 + 1);
+                size_t pos = 0;
+                for (size_t i = 0; i < len; ) {
+                    unsigned char b0 = (unsigned char)s[i];
+                    if ((b0 & 0x80) == 0) {
+                        out[pos++] = (char)toupper(b0);
+                        i += 1;
+                    } else if ((b0 & 0xE0) == 0xC0 && i + 1 < len && ((unsigned char)s[i + 1] & 0xC0) == 0x80) {
+                        uint32_t cp = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)((unsigned char)s[i + 1] & 0x3F);
+                        if ((cp >= 0x00E0 && cp <= 0x00F6) || (cp >= 0x00F8 && cp <= 0x00FE)) cp -= 0x20;
+                        else if (cp == 0x00FF) cp = 0x0178;
+                        else if ((cp >= 0x0100 && cp <= 0x012F) || (cp >= 0x0132 && cp <= 0x0137) || (cp >= 0x014A && cp <= 0x0177)) cp = (cp & 1) ? cp - 1 : cp;
+                        else if ((cp >= 0x0139 && cp <= 0x0148) || (cp >= 0x0179 && cp <= 0x017E)) cp = (cp & 1) ? cp : cp - 1;
+                        out[pos++] = (char)(0xC0 | (cp >> 6));
+                        out[pos++] = (char)(0x80 | (cp & 0x3F));
+                        i += 2;
+                    } else { out[pos++] = (char)b0; i += 1; }
+                }
+                out[pos] = '\0';
+                free(s); s = out;
                 Value res = val_str(s, strlen(s));
                 free(s);
                 return res;
@@ -2379,7 +2593,27 @@ Value native(int id, Value* a, int argc) {
         case 13: // lower
             {
                 char* s = value_to_string(a[0]);
-                for (int i = 0; s[i]; i++) s[i] = tolower((unsigned char)s[i]);
+                size_t len = strlen(s);
+                char* out = (char*)malloc(len * 2 + 1);
+                size_t pos = 0;
+                for (size_t i = 0; i < len; ) {
+                    unsigned char b0 = (unsigned char)s[i];
+                    if ((b0 & 0x80) == 0) {
+                        out[pos++] = (char)tolower(b0);
+                        i += 1;
+                    } else if ((b0 & 0xE0) == 0xC0 && i + 1 < len && ((unsigned char)s[i + 1] & 0xC0) == 0x80) {
+                        uint32_t cp = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)((unsigned char)s[i + 1] & 0x3F);
+                        if ((cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00DE)) cp += 0x20;
+                        else if (cp == 0x0178) cp = 0x00FF;
+                        else if ((cp >= 0x0100 && cp <= 0x012F) || (cp >= 0x0132 && cp <= 0x0137) || (cp >= 0x014A && cp <= 0x0177)) cp = (cp & 1) ? cp : cp + 1;
+                        else if ((cp >= 0x0139 && cp <= 0x0148) || (cp >= 0x0179 && cp <= 0x017E)) cp = (cp & 1) ? cp + 1 : cp;
+                        out[pos++] = (char)(0xC0 | (cp >> 6));
+                        out[pos++] = (char)(0x80 | (cp & 0x3F));
+                        i += 2;
+                    } else { out[pos++] = (char)b0; i += 1; }
+                }
+                out[pos] = '\0';
+                free(s); s = out;
                 Value res = val_str(s, strlen(s));
                 free(s);
                 return res;
@@ -2403,12 +2637,12 @@ Value native(int id, Value* a, int argc) {
                 free(sa); free(sb);
                 return val_bool(res);
             }
-        case 16: // find
+        case 16: // find -> character index (#30)
             {
                 char* sa = value_to_string(a[0]);
                 char* sb = value_to_string(a[1]);
                 char* loc = strstr(sa, sb);
-                int64_t idx = loc ? (int64_t)(loc - sa) : -1;
+                int64_t idx = loc ? pyro_utf8_char_len(sa, (int64_t)(loc - sa)) : -1;
                 free(sa); free(sb);
                 return val_int(idx);
             }
@@ -2421,13 +2655,16 @@ Value native(int id, Value* a, int argc) {
                 size_t new_len = strlen(new_str);
                 
                 if (old_len == 0) {
-                    size_t slen = strlen(s);
-                    size_t res_cap = (slen + 1) * new_len + slen + 1;
+                    int64_t slen = (int64_t)strlen(s);
+                    int64_t nchars = pyro_utf8_char_len(s, slen);
+                    size_t res_cap = (size_t)(nchars + 1) * new_len + (size_t)slen + 1;
                     char* res = malloc(res_cap);
                     size_t pos = 0;
-                    for (size_t i = 0; i < slen; i++) {
+                    for (int64_t i = 0; i < slen; ) {
+                        int64_t step = pyro_utf8_step(s, slen, i);
                         memcpy(res + pos, new_str, new_len); pos += new_len;
-                        res[pos++] = s[i];
+                        memcpy(res + pos, s + i, (size_t)step); pos += (size_t)step;
+                        i += step;
                     }
                     memcpy(res + pos, new_str, new_len); pos += new_len;
                     res[pos] = '\0';
@@ -2464,17 +2701,14 @@ Value native(int id, Value* a, int argc) {
                 free(s); free(old); free(new_str); free(res);
                 return rval;
             }
-        case 18: // substr
+        case 18: // substr -> Unicode character slice (#30)
             {
                 char* s = value_to_string(a[0]);
                 int64_t i = a[1].as.i;
                 int64_t n = a[2].as.i;
-                int64_t len = strlen(s);
-                if (i < 0) i = 0;
-                if (i > len) i = len;
-                int64_t end = i + n;
-                if (n < 0 || end > len) end = len;
-                Value res = val_str(s + i, end - i);
+                int64_t bs = 0, be = 0;
+                pyro_utf8_substr_bounds(s, (int64_t)strlen(s), i, n, &bs, &be);
+                Value res = val_str(s + bs, be - bs);
                 free(s);
                 return res;
             }
@@ -2710,13 +2944,12 @@ Value native(int id, Value* a, int argc) {
                 // type (10.9). Must mirror main.go case 40 exactly.
                 if (a[0].kind == VAL_STR) {
                     char* s = value_to_string(a[0]);
-                    int64_t n = (int64_t)strlen(s);
                     int64_t st = (a[1].kind == VAL_INT) ? a[1].as.i : (int64_t)value_as_float(a[1]);
                     int64_t en = (a[2].kind == VAL_INT) ? a[2].as.i : (int64_t)value_as_float(a[2]);
                     if (st < 0) st = 0;
-                    if (en > n) en = n;
-                    if (st > en) st = en;
-                    Value res = val_str(s + st, en - st);
+                    int64_t bs = 0, be = 0;
+                    if (en > st) pyro_utf8_substr_bounds(s, (int64_t)strlen(s), st, en - st, &bs, &be);
+                    Value res = val_str(s + bs, be - bs);
                     free(s);
                     return res;
                 }
@@ -2943,6 +3176,49 @@ Value native(int id, Value* a, int argc) {
                 return val_bool(ok);
             }
         case 57: // list_dir(path) -> string[] (names only, sorted; empty on error)
+#ifdef _WIN32
+            {
+                char* p = value_to_string(a[0]);
+                RcArray* out = rc_array_new();
+                char** names = NULL;
+                int n = 0, cap = 0;
+                size_t plen = strlen(p);
+                char* pat = (char*)malloc(plen + 3);
+                if (!pat) { free(p); return val_array(out); }
+                memcpy(pat, p, plen);
+                pat[plen] = '\\'; pat[plen + 1] = '*'; pat[plen + 2] = '\0';
+                free(p);
+                wchar_t* wp = pyro_wpath(pat);
+                free(pat);
+                if (!wp) return val_array(out);
+                WIN32_FIND_DATAW fd;
+                HANDLE h = FindFirstFileW(wp, &fd);
+                free(wp);
+                if (h == INVALID_HANDLE_VALUE) return val_array(out);
+                do {
+                    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                    char* u8 = pyro_utf8(fd.cFileName);
+                    if (!u8) continue;
+                    if (n == cap) {
+                        cap = cap ? cap * 2 : 16;
+                        char** grown = (char**)realloc(names, (size_t)cap * sizeof(char*));
+                        if (!grown) { free(u8); break; }
+                        names = grown;
+                    }
+                    names[n++] = u8;
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+                if (names) {
+                    qsort(names, (size_t)n, sizeof(char*), pyro_name_cmp);
+                    for (int i = 0; i < n; i++) {
+                        rc_array_push(out, val_str(names[i], (int64_t)strlen(names[i])));
+                        free(names[i]);
+                    }
+                    free(names);
+                }
+                return val_array(out);
+            }
+#else
             {
                 char* p = value_to_string(a[0]);
                 RcArray* out = rc_array_new();
@@ -2973,6 +3249,7 @@ Value native(int id, Value* a, int argc) {
                 }
                 return val_array(out);
             }
+#endif
         case 58: // make_dir(path) -> bool (creates parents)
             {
                 char* p = value_to_string(a[0]);
@@ -3172,6 +3449,239 @@ Value native(int id, Value* a, int argc) {
                 }
                 return val_array(out);
             }
+        case 69: // sha256(s) -> lowercase hex string
+            {
+                char* s = value_to_string(a[0]);
+                unsigned char dig[32];
+                char hex[65];
+                _pyro_sha256_raw((const unsigned char*)s, strlen(s), dig);
+                free(s);
+                _pyro_hex_encode(dig, 32, hex);
+                return val_str(hex, 64);
+            }
+        case 70: // hmac_sha256(key, msg) -> lowercase hex string
+            {
+                char* k = value_to_string(a[0]);
+                char* m = value_to_string(a[1]);
+                unsigned char dig[32];
+                char hex[65];
+                _pyro_hmac_sha256_raw((const unsigned char*)k, strlen(k),
+                                      (const unsigned char*)m, strlen(m), dig);
+                free(k); free(m);
+                _pyro_hex_encode(dig, 32, hex);
+                return val_str(hex, 64);
+            }
+        case 71: // random_token(n) -> 2*n lowercase hex chars from OS CSPRNG
+            {
+                int64_t n = val_as_int(a[0]);
+                if (n <= 0) return val_str("", 0);
+                unsigned char* buf = (unsigned char*)malloc((size_t)n);
+                char* hex = (char*)malloc((size_t)n * 2 + 1);
+                if (!buf || !hex) { free(buf); free(hex); fatal("random_token: out of memory"); }
+                bool ok = false;
+#ifdef _WIN32
+                typedef unsigned char (WINAPI *RtlGenRandomFn)(void*, unsigned long);
+                HMODULE adv = LoadLibraryA("advapi32.dll");
+                if (adv) {
+                    RtlGenRandomFn rgr = (RtlGenRandomFn)GetProcAddress(adv, "SystemFunction036");
+                    if (rgr && rgr(buf, (unsigned long)n)) ok = true;
+                    FreeLibrary(adv);
+                }
+#else
+                FILE* ur = fopen("/dev/urandom", "rb");
+                if (ur) {
+                    ok = (fread(buf, 1, (size_t)n, ur) == (size_t)n);
+                    fclose(ur);
+                }
+#endif
+                if (!ok) { free(buf); free(hex); fatal("random_token: OS CSPRNG failed"); }
+                _pyro_hex_encode(buf, (size_t)n, hex);
+                Value res = val_str(hex, n * 2);
+                free(buf); free(hex);
+                return res;
+            }
+        case 72: // append_file(path, text) -> bool (UTF-8 path via pyro_fopen)
+            {
+                char* path = value_to_string(a[0]);
+                cap_fs(false, path, "append_file()");
+                char* data = value_to_string(a[1]);
+                FILE* f = pyro_fopen(path, "ab");
+                bool ok = false;
+                if (f) {
+                    size_t dlen = strlen(data);
+                    ok = (fwrite(data, 1, dlen, f) == dlen);
+                    fclose(f);
+                }
+                free(path); free(data);
+                return val_bool(ok);
+            }
+        case 73: // typeof(v) -> string
+            {
+                const char* tn = "unknown";
+                switch (a[0].kind) {
+                    case VAL_NULL:  tn = "null"; break;
+                    case VAL_BOOL:  tn = "bool"; break;
+                    case VAL_INT:   tn = "int"; break;
+                    case VAL_FLOAT: tn = "number"; break;
+                    case VAL_STR:   tn = "string"; break;
+                    case VAL_ARRAY: tn = "array"; break;
+                    case VAL_MAP:   tn = "map"; break;
+                    case VAL_FUNC:  tn = "fn"; break;
+                }
+                return val_str(tn, (int64_t)strlen(tn));
+            }
+        case 74: // byte_len(s) -> UTF-8 byte length (#30)
+            {
+                if (a[0].kind == VAL_STR && a[0].as.str) return val_int(a[0].as.str->length);
+                char* s = value_to_string(a[0]);
+                int64_t n = (int64_t)strlen(s);
+                free(s);
+                return val_int(n);
+            }
+        case 75: // read_bytes(path) -> int[] (0..255; empty on error)
+            {
+                char* path = value_to_string(a[0]);
+                cap_fs(true, path, "read_bytes()");
+                RcArray* arr = rc_array_new();
+                FILE* f = pyro_fopen(path, "rb");
+                if (f) {
+                    fseek(f, 0, SEEK_END);
+                    long sz = ftell(f);
+                    fseek(f, 0, SEEK_SET);
+                    if (sz > 0) {
+                        unsigned char* buf = (unsigned char*)malloc((size_t)sz);
+                        if (buf) {
+                            size_t nr = fread(buf, 1, (size_t)sz, f);
+                            for (size_t i = 0; i < nr; i++) {
+                                Value bv = val_int((int64_t)buf[i]);
+                                rc_array_push(arr, bv);
+                            }
+                            free(buf);
+                        }
+                    }
+                    fclose(f);
+                }
+                free(path);
+                Value out = { .kind = VAL_ARRAY, .as.arr = arr };
+                return out;
+            }
+        case 76: // self_exe() -> string
+            {
+#ifdef _WIN32
+                wchar_t wbuf[4096];
+                DWORD n = GetModuleFileNameW(NULL, wbuf, 4096);
+                if (n == 0 || n >= 4096) return val_str("", 0);
+                int ulen = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)n, NULL, 0, NULL, NULL);
+                if (ulen <= 0) return val_str("", 0);
+                char* ubuf = (char*)malloc((size_t)ulen + 1);
+                if (!ubuf) return val_str("", 0);
+                WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)n, ubuf, ulen, NULL, NULL);
+                ubuf[ulen] = '\0';
+                Value res = val_str(ubuf, (int64_t)ulen);
+                free(ubuf);
+                return res;
+#else
+                char buf[4096];
+                ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+                if (n <= 0) return val_str("", 0);
+                buf[n] = '\0';
+                return val_str(buf, (int64_t)n);
+#endif
+            }
+        case 77: // run_pyro(path, args) -> int
+            {
+                char* path = value_to_string(a[0]);
+                cap_fs(true, path, "run_pyro()");
+                int rc = 1;
+                if (g_run_hook) {
+                    int c_argc = 0;
+                    char** c_argv = NULL;
+                    if (a[1].kind == VAL_ARRAY && a[1].as.arr && a[1].as.arr->length > 0) {
+                        c_argc = (int)a[1].as.arr->length;
+                        c_argv = (char**)malloc(sizeof(char*) * (size_t)c_argc);
+                        for (int i = 0; i < c_argc; i++) {
+                            c_argv[i] = value_to_string(a[1].as.arr->data[i]);
+                        }
+                    }
+                    rc = g_run_hook(path, c_argc, c_argv);
+                    for (int i = 0; i < c_argc; i++) free(c_argv[i]);
+                    free(c_argv);
+                } else {
+                    fprintf(stderr, "[Pyro VM] run_pyro() is only supported inside the Pyro VM\n");
+                }
+                free(path);
+                return val_int((int64_t)rc);
+            }
+        case 78: // pyro_run_capture(path, args, force_sandbox) -> map
+            {
+                char* path = value_to_string(a[0]);
+                cap_fs(true, path, "pyro_run_capture()");
+                free(path);
+                RcMap* m = rc_map_new();
+                Value k_ok = val_str("ok", 2), k_ec = val_str("exit_code", 9);
+                Value k_out = val_str("stdout", 6), k_err = val_str("error", 5), k_dur = val_str("duration_ms", 11);
+                Value v_err = val_str("pyro_run_capture() requires the Go or C# Pyro VM host", 53);
+                rc_map_set(m, k_ok, val_bool(false));
+                rc_map_set(m, k_ec, val_int(1));
+                rc_map_set(m, k_out, val_str("", 0));
+                rc_map_set(m, k_err, v_err);
+                rc_map_set(m, k_dur, val_int(0));
+                release_value(k_ok); release_value(k_ec); release_value(k_out); release_value(k_err); release_value(k_dur); release_value(v_err);
+                Value out = { .kind = VAL_MAP, .as.map = m };
+                return out;
+            }
+        case 79: // pyro_call(path, fn_name, fn_args, force_sandbox) -> map
+            {
+                char* path = value_to_string(a[0]);
+                cap_fs(true, path, "pyro_call()");
+                free(path);
+                RcMap* m = rc_map_new();
+                Value k_ok = val_str("ok", 2), k_ec = val_str("exit_code", 9), k_res = val_str("result", 6);
+                Value k_out = val_str("stdout", 6), k_err = val_str("error", 5), k_dur = val_str("duration_ms", 11);
+                Value v_err = val_str("pyro_call() requires the Go or C# Pyro VM host", 46);
+                rc_map_set(m, k_ok, val_bool(false));
+                rc_map_set(m, k_ec, val_int(1));
+                rc_map_set(m, k_res, val_null());
+                rc_map_set(m, k_out, val_str("", 0));
+                rc_map_set(m, k_err, v_err);
+                rc_map_set(m, k_dur, val_int(0));
+                release_value(k_ok); release_value(k_ec); release_value(k_res); release_value(k_out); release_value(k_err); release_value(k_dur); release_value(v_err);
+                Value out = { .kind = VAL_MAP, .as.map = m };
+                return out;
+            }
+        case 80: // polyglot_exec(lang, code, input_json) -> map
+            {
+                char* lang = value_to_string(a[0]);
+                cap_exec(lang, "polyglot_exec()");
+                free(lang);
+                RcMap* m = rc_map_new();
+                Value k_ok = val_str("ok", 2), k_ec = val_str("exit_code", 9);
+                Value k_out = val_str("stdout", 6), k_err = val_str("stderr", 6), k_dur = val_str("duration_ms", 11);
+                Value v_err = val_str("polyglot_exec() requires the Go/C# Pyro VM or go/node/python backend", 68);
+                rc_map_set(m, k_ok, val_bool(false));
+                rc_map_set(m, k_ec, val_int(1));
+                rc_map_set(m, k_out, val_str("", 0));
+                rc_map_set(m, k_err, v_err);
+                rc_map_set(m, k_dur, val_int(0));
+                release_value(k_ok); release_value(k_ec); release_value(k_out); release_value(k_err); release_value(k_dur); release_value(v_err);
+                Value out = { .kind = VAL_MAP, .as.map = m };
+                return out;
+            }
+        case 81: // cpu_count() -> int
+            {
+#ifdef _WIN32
+                SYSTEM_INFO si;
+                GetSystemInfo(&si);
+                return val_int(si.dwNumberOfProcessors > 0 ? (int64_t)si.dwNumberOfProcessors : 1);
+#else
+                long n = sysconf(_SC_NPROCESSORS_ONLN);
+                return val_int(n > 0 ? (int64_t)n : 1);
+#endif
+            }
+        case 82: case 83: case 84: case 85: case 86: case 87: case 88:
+        case 89: case 90: case 91: case 92: case 93: case 94: case 95: case 96:
+            fatal("multi-threading natives (82-96) require the Go or C# Pyro VM, or --backend go");
+            return val_null();
     }
     fatal("unknown native builtin");
     return val_null();
@@ -3332,30 +3842,30 @@ Value bin_op(uint8_t op, Value a, Value b) {
         // Shared by the C VM, the C++ VM and the AOT route.
         case opADD: {
             int64_t r;
-            if (pyro_add_ovf(x, y, &r)) fatal("[Cryo Security] Overflow: integer addition");
+            if (pyro_add_ovf(x, y, &r)) pyro_fault("[Cryo Security] Overflow: integer addition");
             return val_int(r);
         }
         case opSUB: {
             int64_t r;
-            if (pyro_sub_ovf(x, y, &r)) fatal("[Cryo Security] Overflow: integer subtraction");
+            if (pyro_sub_ovf(x, y, &r)) pyro_fault("[Cryo Security] Overflow: integer subtraction");
             return val_int(r);
         }
         case opMUL: {
             int64_t r;
-            if (pyro_mul_ovf(x, y, &r)) fatal("[Cryo Security] Overflow: integer multiplication");
+            if (pyro_mul_ovf(x, y, &r)) pyro_fault("[Cryo Security] Overflow: integer multiplication");
             return val_int(r);
         }
         case opDIV:
             if (y == 0) {
-                fatal("[Cryo Security] DivByZero: integer division");
+                pyro_fault("[Cryo Security] DivByZero: integer division");
             }
             if (x == INT64_MIN && y == -1) {
-                fatal("[Cryo Security] Overflow: INT64_MIN / -1");
+                pyro_fault("[Cryo Security] Overflow: INT64_MIN / -1");
             }
             return val_int(x / y);
         case opMOD:
             if (y == 0) {
-                fatal("[Cryo Security] DivByZero: modulo");
+                pyro_fault("[Cryo Security] DivByZero: modulo");
             }
             if (x == INT64_MIN && y == -1) {
                 return val_int(0);

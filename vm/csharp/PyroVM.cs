@@ -7,12 +7,15 @@
 // ============================================================
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace PyroVM;
 
@@ -68,7 +71,7 @@ public class Value {
         if (double.IsNaN(d)) return "NaN";
         if (double.IsPositiveInfinity(d)) return "+Inf";
         if (double.IsNegativeInfinity(d)) return "-Inf";
-        if (d == Math.Floor(d) && Math.Abs(d) < 1e15)
+        if (d == 0.0 && BitConverter.DoubleToInt64Bits(d) < 0) return "-0"; if (d == Math.Floor(d) && Math.Abs(d) < 1e15)
             return ((long)d).ToString(CultureInfo.InvariantCulture);
         return d.ToString("R", CultureInfo.InvariantCulture);
     }
@@ -169,14 +172,63 @@ public class VM {
     private int _pc = 0;
 
     private static readonly Random _rng = new();
+    private static long _nextSyncId = 0;
+    private static readonly ConcurrentDictionary<long, Task<(Value Res, string Err)>> _threads = new();
+    private static readonly ConcurrentDictionary<long, BlockingCollection<Value>> _chans = new();
+    private static readonly ConcurrentDictionary<long, object> _mutexes = new();
+    private static readonly ConcurrentDictionary<long, long[]> _atomics = new();
+    private static readonly object _printLock = new();
 
-    public VM(Program prog) {
+    private static Value CloneValue(Value v) {
+        if (v == null) return Value.Null;
+        if (v.Kind == ValueKind.Array && v.Arr != null) {
+            var copy = new List<Value>(v.Arr.Count);
+            foreach (var item in v.Arr) copy.Add(CloneValue(item));
+            return Value.FromArray(copy);
+        }
+        if (v.Kind == ValueKind.Map && v.Map != null) {
+            var copy = new Dictionary<string, (Value Key, Value Val)>(v.Map.Count);
+            foreach (var kv in v.Map) copy[kv.Key] = (CloneValue(kv.Value.Key), CloneValue(kv.Value.Val));
+            return Value.FromMap(copy);
+        }
+        if (v.Kind == ValueKind.Func && v.Captures != null) {
+            var copy = new List<Value>(v.Captures.Count);
+            foreach (var item in v.Captures) copy.Add(CloneValue(item));
+            return Value.FromFunc(v.FnIdx, copy);
+        }
+        return v;
+    }
+
+    private readonly string[] _overrideArgs;
+    private readonly bool _childMode;
+    private readonly TextWriter _outWriter;
+    private readonly StringBuilder _errCapture;
+
+    private class ChildExitException : Exception {
+        public int Code { get; }
+        public ChildExitException(int code) { Code = code; }
+    }
+
+    public VM(Program prog, string[] overrideArgs = null, bool childMode = false,
+              TextWriter outWriter = null, StringBuilder errCapture = null, List<Value> initGlobals = null) {
         _prog = prog;
+        _overrideArgs = overrideArgs;
+        _childMode = childMode;
+        _outWriter = outWriter ?? Console.Out;
+        _errCapture = errCapture;
+        if (initGlobals != null) {
+            foreach (var g in initGlobals) _globals.Add(CloneValue(g));
+        }
     }
 
     private void Fatal(string msg) {
-        Console.Error.WriteLine("[Pyro VM] " + msg);
-        PrintStackTrace();
+        if (_errCapture != null) {
+            _errCapture.Append(msg);
+        } else {
+            Console.Error.WriteLine("[Pyro VM] " + msg);
+            PrintStackTrace();
+        }
+        if (_childMode) throw new ChildExitException(1);
         Environment.Exit(1);
     }
 
@@ -241,12 +293,20 @@ public class VM {
     }
 
     public void Run() {
-        if (_prog.Funcs.Count == 0) return;
-        var mainFn = _prog.Funcs[_prog.EntryFn];
+        RunEntry(_prog.EntryFn, null);
+    }
+
+    public Value RunEntry(int entryFn, List<Value> initArgs) {
+        if (_prog.Funcs.Count == 0) return Value.Null;
+        var mainFn = _prog.Funcs[entryFn];
         for (int i = 0; i < mainFn.NLocals; i++) {
             _locals[i] = Value.Null;
         }
-        _frames[0] = new Frame { RetPC = -1, LocalsBase = 0, NLocals = mainFn.NLocals, Fn = _prog.EntryFn };
+        if (initArgs != null) {
+            int nc = Math.Min(initArgs.Count, mainFn.NLocals);
+            for (int i = 0; i < nc; i++) _locals[i] = initArgs[i];
+        }
+        _frames[0] = new Frame { RetPC = -1, LocalsBase = 0, NLocals = mainFn.NLocals, Fn = entryFn };
         _fp = 1;
         _pc = (int)mainFn.Entry;
         _hp = 0;
@@ -267,7 +327,7 @@ public class VM {
 
             switch (op) {
                 case 0x00: // opHALT
-                    return;
+                    return Value.Null;
 
                 case 0x01: { // opCONST
                     ushort idx = ReadU16(code, ref _pc);
@@ -329,7 +389,11 @@ public class VM {
                     } else {
                         long ires;
                         try { ires = checked(a.I + b.I); }
-                        catch (OverflowException) { Fatal("[Cryo Security] Overflow: integer addition"); ires = 0; }
+                        catch (OverflowException) {
+                            string msg = "[Cryo Security] Overflow: integer addition";
+                            if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
+                            break;
+                        }
                         _stack[_sp++] = Value.FromInt(ires);
                     }
                     break;
@@ -345,7 +409,11 @@ public class VM {
                     } else {
                         long ires;
                         try { ires = checked(a.I - b.I); }
-                        catch (OverflowException) { Fatal("[Cryo Security] Overflow: integer subtraction"); ires = 0; }
+                        catch (OverflowException) {
+                            string msg = "[Cryo Security] Overflow: integer subtraction";
+                            if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
+                            break;
+                        }
                         _stack[_sp++] = Value.FromInt(ires);
                     }
                     break;
@@ -361,7 +429,11 @@ public class VM {
                     } else {
                         long ires;
                         try { ires = checked(a.I * b.I); }
-                        catch (OverflowException) { Fatal("[Cryo Security] Overflow: integer multiplication"); ires = 0; }
+                        catch (OverflowException) {
+                            string msg = "[Cryo Security] Overflow: integer multiplication";
+                            if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
+                            break;
+                        }
                         _stack[_sp++] = Value.FromInt(ires);
                     }
                     break;
@@ -373,15 +445,15 @@ public class VM {
                     if (a.Kind == ValueKind.Float || b.Kind == ValueKind.Float) {
                         double fa = (a.Kind == ValueKind.Float) ? a.F : (double)a.I;
                         double fb = (b.Kind == ValueKind.Float) ? b.F : (double)b.I;
-                        if (fb == 0.0) {
-                            string msg = "[Cryo Security] DivisionByZeroError: division by zero";
-                            if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
-                            break;
-                        }
                         _stack[_sp++] = Value.FromFloat(fa / fb);
                     } else {
                         if (b.I == 0) {
-                            string msg = "[Cryo Security] DivisionByZeroError: division by zero";
+                            string msg = "[Cryo Security] DivByZero: integer division";
+                            if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
+                            break;
+                        }
+                        if (a.I == long.MinValue && b.I == -1) {
+                            string msg = "[Cryo Security] Overflow: INT64_MIN / -1";
                             if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
                             break;
                         }
@@ -394,8 +466,12 @@ public class VM {
                     var b = _stack[--_sp];
                     var a = _stack[--_sp];
                     if (b.I == 0) {
-                        string msg = "[Cryo Security] DivByZero: integer division";
+                        string msg = "[Cryo Security] DivByZero: modulo";
                         if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
+                        break;
+                    }
+                    if (a.I == long.MinValue && b.I == -1) {
+                        _stack[_sp++] = Value.FromInt(0);
                         break;
                     }
                     _stack[_sp++] = Value.FromInt(a.I % b.I);
@@ -405,7 +481,11 @@ public class VM {
                 case 0x15: { // opNEG
                     var a = _stack[_sp - 1];
                     if (a.Kind == ValueKind.Float) _stack[_sp - 1] = Value.FromFloat(-a.F);
-                    else _stack[_sp - 1] = Value.FromInt(-a.I);
+                    else if (a.I == long.MinValue) {
+                        _sp--;
+                        string msg = "[Cryo Security] Overflow: integer negation";
+                        if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
+                    } else _stack[_sp - 1] = Value.FromInt(-a.I);
                     break;
                 }
 
@@ -556,12 +636,12 @@ public class VM {
                     if (fi >= _prog.Funcs.Count) Fatal("malformed .pyro: function index out of range");
                     var fn = _prog.Funcs[fi];
                     int nextBase = _frames[_fp - 1].LocalsBase + _frames[_fp - 1].NLocals;
-                    if (nextBase + fn.NLocals > STACK_MAX - 2) Fatal("malformed .pyro: locals stack overflow");
+                    if (nextBase + fn.NLocals > STACK_MAX - 2) Fatal("malformed .pyro: locals stack overflow (runaway recursion?)");
                     for (int i = 0; i < fn.NLocals; i++) _locals[nextBase + i] = Value.Null;
                     int baseIdx = _sp - argc;
                     for (int i = 0; i < argc; i++) _locals[nextBase + i] = _stack[baseIdx + i];
                     _sp = baseIdx;
-                    if (_fp > FRAME_MAX - 2) Fatal("malformed .pyro: call stack overflow");
+                    if (_fp > FRAME_MAX - 2) Fatal("malformed .pyro: call stack overflow (runaway recursion?)");
                     _frames[_fp++] = new Frame { RetPC = _pc, LocalsBase = nextBase, NLocals = fn.NLocals, Fn = fi };
                     _pc = (int)fn.Entry;
                     break;
@@ -571,7 +651,7 @@ public class VM {
                     var ret = _stack[--_sp];
                     if (_fp <= 0) Fatal("malformed .pyro: return with no frame to return to");
                     var fr = _frames[--_fp];
-                    if (fr.RetPC < 0) return;
+                    if (fr.RetPC < 0) return ret;
                     _pc = fr.RetPC;
                     _stack[_sp++] = ret;
                     break;
@@ -602,13 +682,13 @@ public class VM {
                     if (fi >= _prog.Funcs.Count) Fatal("malformed .pyro: function index out of range");
                     var fn = _prog.Funcs[fi];
                     int nextBase = _frames[_fp - 1].LocalsBase + _frames[_fp - 1].NLocals;
-                    if (nextBase + fn.NLocals > STACK_MAX - 2) Fatal("malformed .pyro: locals stack overflow");
+                    if (nextBase + fn.NLocals > STACK_MAX - 2) Fatal("malformed .pyro: locals stack overflow (runaway recursion?)");
                     for (int i = 0; i < fn.NLocals; i++) _locals[nextBase + i] = Value.Null;
                     int ncap = fnval.Captures != null ? fnval.Captures.Count : 0;
                     for (int i = 0; i < ncap; i++) _locals[nextBase + i] = fnval.Captures[i];
                     for (int i = 0; i < argc; i++) _locals[nextBase + ncap + i] = _stack[baseIdx + i];
                     _sp = baseIdx - 1;
-                    if (_fp > FRAME_MAX - 2) Fatal("malformed .pyro: call stack overflow");
+                    if (_fp > FRAME_MAX - 2) Fatal("malformed .pyro: call stack overflow (runaway recursion?)");
                     _frames[_fp++] = new Frame { RetPC = _pc, LocalsBase = nextBase, NLocals = fn.NLocals, Fn = fi };
                     _pc = (int)fn.Entry;
                     break;
@@ -616,7 +696,7 @@ public class VM {
 
                 case 0x50: { // opPRINT
                     var v = _stack[--_sp];
-                    Console.WriteLine(v.ToString());
+                    lock (_printLock) { _outWriter.WriteLine(v.ToString()); }
                     break;
                 }
 
@@ -631,7 +711,7 @@ public class VM {
                 }
 
                 case 0x52: // opPRINTLN
-                    Console.WriteLine();
+                    _outWriter.WriteLine();
                     break;
 
                 case 0x60: { // opNEWARR
@@ -675,13 +755,12 @@ public class VM {
                         string k = key.ToString();
                         _stack[_sp++] = cont.Map.TryGetValue(k, out var pair) ? pair.Val : Value.Null;
                     } else if (cont.Kind == ValueKind.Str) {
-                        long idx = key.I;
-                        if (idx < 0 || idx >= cont.S.Length) {
+                        if (!CharAt(cont.S, key.I, out string ch)) {
                             string msg = "[Cryo Security] IndexError: string index out of bounds";
                             if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
                             break;
                         }
-                        _stack[_sp++] = Value.FromStr(cont.S[(int)idx].ToString());
+                        _stack[_sp++] = Value.FromStr(ch);
                     } else {
                         Fatal("indexing on non-collection");
                     }
@@ -711,7 +790,7 @@ public class VM {
                 case 0x64: { // opLEN
                     var v = _stack[_sp - 1];
                     long len = v.Kind switch {
-                        ValueKind.Str => v.S.Length,
+                        ValueKind.Str => CharLen(v.S),
                         ValueKind.Array => v.Arr.Count,
                         ValueKind.Map => v.Map.Count,
                         _ => 0
@@ -873,30 +952,35 @@ public class VM {
                 string sub = a[1].ToString();
                 return Value.FromBool(s.Contains(sub));
             }
-            case 16: { // find
+            case 16: { // find -> character index (#30)
                 string s = a[0].ToString();
                 string sub = a[1].ToString();
-                return Value.FromInt(s.IndexOf(sub, StringComparison.Ordinal));
+                return Value.FromInt(CharFind(s, sub));
             }
             case 17: { // replace
                 string s = a[0].ToString();
                 string oldV = a[1].ToString();
                 string newV = a[2].ToString();
+                if (oldV.Length == 0) {
+                    var sb = new StringBuilder();
+                    foreach (var r in s.EnumerateRunes()) { sb.Append(newV); sb.Append(r.ToString()); }
+                    sb.Append(newV);
+                    return Value.FromStr(sb.ToString());
+                }
                 return Value.FromStr(s.Replace(oldV, newV));
             }
-            case 18: { // substr
-                string s = a[0].ToString();
-                int start = (int)a[1].I;
-                int len = (int)a[2].I;
-                if (start < 0 || start > s.Length || len < 0) return Value.FromStr("");
-                if (start + len > s.Length) len = s.Length - start;
-                return Value.FromStr(s.Substring(start, len));
+            case 18: { // substr -> Unicode character slice (#30)
+                return Value.FromStr(CharSubstr(a[0].ToString(), a[1].I, a[2].I));
             }
             case 19: { // split
                 string s = a[0].ToString();
                 string sep = a[1].ToString();
-                string[] parts = s.Split(new[] { sep }, StringSplitOptions.None);
                 var arr = new List<Value>();
+                if (sep.Length == 0) {
+                    foreach (var r in s.EnumerateRunes()) arr.Add(Value.FromStr(r.ToString()));
+                    return Value.FromArray(arr);
+                }
+                string[] parts = s.Split(new[] { sep }, StringSplitOptions.None);
                 foreach (var p in parts) arr.Add(Value.FromStr(p));
                 return Value.FromArray(arr);
             }
@@ -925,8 +1009,12 @@ public class VM {
             }
             case 29: { // args
                 var arr = new List<Value>();
+                if (_overrideArgs != null) {
+                    foreach (var s in _overrideArgs) arr.Add(Value.FromStr(s));
+                    return Value.FromArray(arr);
+                }
                 string[] cliArgs = Environment.GetCommandLineArgs();
-                for (int i = 2; i < cliArgs.Length; i++) arr.Add(Value.FromStr(cliArgs[i]));
+                for (int i = EntryPoint.ArgsStartIdx; i < cliArgs.Length; i++) arr.Add(Value.FromStr(cliArgs[i]));
                 return Value.FromArray(arr);
             }
             case 31: { // clamp
@@ -999,13 +1087,7 @@ public class VM {
                     return Value.FromArray(a[0].Arr.GetRange(start, end - start));
                 }
                 if (a[0].Kind == ValueKind.Str) {
-                    string s = a[0].S;
-                    int start = (int)a[1].I;
-                    int end = (int)a[2].I;
-                    if (start < 0) start = 0;
-                    if (end > s.Length) end = s.Length;
-                    if (start >= end) return Value.FromStr("");
-                    return Value.FromStr(s.Substring(start, end - start));
+                    return Value.FromStr(CharSlice(a[0].S, a[1].I, a[2].I));
                 }
                 return a[0];
             }
@@ -1088,17 +1170,443 @@ public class VM {
                 string varName = a[0].ToString();
                 return Value.FromStr(Environment.GetEnvironmentVariable(varName) ?? "");
             }
+            case 69: { // sha256
+                byte[] hash = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(a[0].ToString()));
+                return Value.FromStr(Convert.ToHexString(hash).ToLowerInvariant());
+            }
+            case 70: { // hmac_sha256
+                using var h = new System.Security.Cryptography.HMACSHA256(Encoding.UTF8.GetBytes(a[0].ToString()));
+                byte[] mac = h.ComputeHash(Encoding.UTF8.GetBytes(a[1].ToString()));
+                return Value.FromStr(Convert.ToHexString(mac).ToLowerInvariant());
+            }
+            case 71: { // random_token
+                int n = (int)a[0].I;
+                if (n <= 0) return Value.FromStr("");
+                byte[] buf = System.Security.Cryptography.RandomNumberGenerator.GetBytes(n);
+                return Value.FromStr(Convert.ToHexString(buf).ToLowerInvariant());
+            }
+            case 72: { // append_file
+                try {
+                    File.AppendAllText(a[0].ToString(), a[1].ToString(), new UTF8Encoding(false));
+                    return Value.FromBool(true);
+                } catch {
+                    return Value.FromBool(false);
+                }
+            }
+            case 73: { // typeof
+                return a[0].Kind switch {
+                    ValueKind.Null  => Value.FromStr("null"),
+                    ValueKind.Bool  => Value.FromStr("bool"),
+                    ValueKind.Int   => Value.FromStr("int"),
+                    ValueKind.Float => Value.FromStr("number"),
+                    ValueKind.Str   => Value.FromStr("string"),
+                    ValueKind.Array => Value.FromStr("array"),
+                    ValueKind.Map   => Value.FromStr("map"),
+                    ValueKind.Func  => Value.FromStr("fn"),
+                    _             => Value.FromStr("unknown"),
+                };
+            }
+            case 74: { // byte_len
+                return Value.FromInt(Encoding.UTF8.GetByteCount(a[0].ToString()));
+            }
+            case 75: { // read_bytes
+                string path = a[0].ToString();
+                var arr = new List<Value>();
+                try {
+                    byte[] raw = File.ReadAllBytes(path);
+                    for (int i = 0; i < raw.Length; i++) arr.Add(Value.FromInt(raw[i]));
+                } catch {}
+                return Value.FromArray(arr);
+            }
+            case 76: { // self_exe
+                return Value.FromStr(Environment.ProcessPath ?? "");
+            }
+            case 77: { // run_pyro
+                string path = a[0].ToString();
+                var cargs = new List<string>();
+                if (a.Length > 1 && a[1].Kind == ValueKind.Array) {
+                    foreach (var item in a[1].Arr) cargs.Add(item.ToString());
+                }
+                try {
+                    byte[] raw = File.ReadAllBytes(path);
+                    var childProg = Load(raw);
+                    var childVm = new VM(childProg, cargs.ToArray(), childMode: true);
+                    childVm.Run();
+                    return Value.FromInt(0);
+                } catch (ChildExitException ce) {
+                    return Value.FromInt(ce.Code);
+                } catch (Exception ex) {
+                    Console.Error.WriteLine("[Pyro VM] run_pyro: " + ex.Message);
+                    return Value.FromInt(1);
+                }
+            }
+            case 78: { // pyro_run_capture(path, args, force_sandbox) -> map
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                string path = a[0].ToString();
+                var cargs = new List<string>();
+                if (a.Length > 1 && a[1].Kind == ValueKind.Array) {
+                    foreach (var item in a[1].Arr) cargs.Add(item.ToString());
+                }
+                bool forceSb = a.Length > 2 && a[2].IsTruthy();
+                var outW = new StringWriter();
+                var errB = new StringBuilder();
+                bool ok = true;
+                long ec = 0;
+                try {
+                    byte[] raw = File.ReadAllBytes(path);
+                    var childProg = Load(raw);
+                    if (_prog.Sandboxed || forceSb) childProg.Sandboxed = true;
+                    var childVm = new VM(childProg, cargs.ToArray(), childMode: true, outWriter: outW, errCapture: errB);
+                    childVm.Run();
+                } catch (ChildExitException ce) {
+                    ok = false; ec = ce.Code;
+                } catch (Exception ex) {
+                    ok = false; ec = 1;
+                    if (errB.Length == 0) errB.Append(ex.Message);
+                }
+                sw.Stop();
+                var m = new Dictionary<string, (Value Key, Value Val)> {
+                    ["ok"] = (Value.FromStr("ok"), Value.FromBool(ok)),
+                    ["exit_code"] = (Value.FromStr("exit_code"), Value.FromInt(ec)),
+                    ["stdout"] = (Value.FromStr("stdout"), Value.FromStr(outW.ToString().Replace("\r\n", "\n"))),
+                    ["error"] = (Value.FromStr("error"), Value.FromStr(errB.ToString())),
+                    ["duration_ms"] = (Value.FromStr("duration_ms"), Value.FromInt(sw.ElapsedMilliseconds)),
+                };
+                return Value.FromMap(m);
+            }
+            case 79: { // pyro_call(path, fn_name, fn_args, force_sandbox) -> map
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                string path = a[0].ToString();
+                string fnName = a[1].ToString();
+                var fnArgs = (a.Length > 2 && a[2].Kind == ValueKind.Array) ? a[2].Arr : new List<Value>();
+                bool forceSb = a.Length > 3 && a[3].IsTruthy();
+                var outW = new StringWriter();
+                var errB = new StringBuilder();
+                bool ok = true;
+                long ec = 0;
+                Value res = Value.Null;
+                try {
+                    byte[] raw = File.ReadAllBytes(path);
+                    var childProg = Load(raw);
+                    if (_prog.Sandboxed || forceSb) childProg.Sandboxed = true;
+                    int fnIdx = -1;
+                    for (int i = 0; i < childProg.Funcs.Count; i++) {
+                        if (childProg.Funcs[i].Name == fnName) { fnIdx = i; break; }
+                    }
+                    if (fnIdx < 0) {
+                        ok = false; ec = 1;
+                        errB.Append($"function '{fnName}' not found in {path}");
+                    } else if (fnArgs.Count != childProg.Funcs[fnIdx].NParams) {
+                        ok = false; ec = 1;
+                        errB.Append($"function '{fnName}' expects {childProg.Funcs[fnIdx].NParams} argument(s), got {fnArgs.Count}");
+                    } else {
+                        var childVm = new VM(childProg, Array.Empty<string>(), childMode: true, outWriter: outW, errCapture: errB);
+                        res = childVm.RunEntry(fnIdx, fnArgs);
+                    }
+                } catch (ChildExitException ce) {
+                    ok = false; ec = ce.Code;
+                } catch (Exception ex) {
+                    ok = false; ec = 1;
+                    if (errB.Length == 0) errB.Append(ex.Message);
+                }
+                sw.Stop();
+                var m = new Dictionary<string, (Value Key, Value Val)> {
+                    ["ok"] = (Value.FromStr("ok"), Value.FromBool(ok)),
+                    ["exit_code"] = (Value.FromStr("exit_code"), Value.FromInt(ec)),
+                    ["result"] = (Value.FromStr("result"), res),
+                    ["stdout"] = (Value.FromStr("stdout"), Value.FromStr(outW.ToString().Replace("\r\n", "\n"))),
+                    ["error"] = (Value.FromStr("error"), Value.FromStr(errB.ToString())),
+                    ["duration_ms"] = (Value.FromStr("duration_ms"), Value.FromInt(sw.ElapsedMilliseconds)),
+                };
+                return Value.FromMap(m);
+            }
+            case 80: { // polyglot_exec(lang, code, input_json) -> map
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                string lang = a[0].ToString().Trim().ToLowerInvariant();
+                string codeStr = a[1].ToString();
+                string inputJson = a[2].ToString();
+                bool isWin = OperatingSystem.IsWindows();
+                string ext = lang switch {
+                    "python" or "py" => ".py",
+                    "node" or "js" or "javascript" => ".js",
+                    "go" => ".go",
+                    "shell" or "sh" or "powershell" or "bash" => isWin ? ".ps1" : ".sh",
+                    _ => ""
+                };
+                if (string.IsNullOrEmpty(ext)) {
+                    sw.Stop();
+                    return Value.FromMap(new Dictionary<string, (Value Key, Value Val)> {
+                        ["ok"] = (Value.FromStr("ok"), Value.FromBool(false)),
+                        ["exit_code"] = (Value.FromStr("exit_code"), Value.FromInt(1)),
+                        ["stdout"] = (Value.FromStr("stdout"), Value.FromStr("")),
+                        ["stderr"] = (Value.FromStr("stderr"), Value.FromStr("unsupported polyglot language: " + a[0].ToString())),
+                        ["duration_ms"] = (Value.FromStr("duration_ms"), Value.FromInt(sw.ElapsedMilliseconds)),
+                    });
+                }
+                string tmp = Path.Combine(Path.GetTempPath(), "cryo_pg_" + Guid.NewGuid().ToString("N") + ext);
+                File.WriteAllText(tmp, codeStr, new UTF8Encoding(false));
+                try {
+                    var psi = new System.Diagnostics.ProcessStartInfo {
+                        RedirectStandardInput = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                    };
+                    psi.Environment["CRYO_INPUT"] = inputJson;
+                    psi.Environment["PYTHONIOENCODING"] = "utf-8";
+                    if (ext == ".py") { psi.FileName = isWin ? "python" : "python3"; psi.ArgumentList.Add(tmp); }
+                    else if (ext == ".js") { psi.FileName = "node"; psi.ArgumentList.Add(tmp); }
+                    else if (ext == ".go") { psi.FileName = "go"; psi.ArgumentList.Add("run"); psi.ArgumentList.Add(tmp); }
+                    else if (isWin) {
+                        psi.FileName = "powershell";
+                        psi.ArgumentList.Add("-NoProfile"); psi.ArgumentList.Add("-NonInteractive");
+                        psi.ArgumentList.Add("-ExecutionPolicy"); psi.ArgumentList.Add("Bypass");
+                        psi.ArgumentList.Add("-File"); psi.ArgumentList.Add(tmp);
+                    } else { psi.FileName = "sh"; psi.ArgumentList.Add(tmp); }
+                    using var proc = System.Diagnostics.Process.Start(psi);
+                    proc.StandardInput.Write(inputJson);
+                    proc.StandardInput.Close();
+                    string sout = proc.StandardOutput.ReadToEnd();
+                    string serr = proc.StandardError.ReadToEnd();
+                    proc.WaitForExit();
+                    sw.Stop();
+                    return Value.FromMap(new Dictionary<string, (Value Key, Value Val)> {
+                        ["ok"] = (Value.FromStr("ok"), Value.FromBool(proc.ExitCode == 0)),
+                        ["exit_code"] = (Value.FromStr("exit_code"), Value.FromInt(proc.ExitCode)),
+                        ["stdout"] = (Value.FromStr("stdout"), Value.FromStr(sout)),
+                        ["stderr"] = (Value.FromStr("stderr"), Value.FromStr(serr)),
+                        ["duration_ms"] = (Value.FromStr("duration_ms"), Value.FromInt(sw.ElapsedMilliseconds)),
+                    });
+                } catch (Exception ex) {
+                    sw.Stop();
+                    return Value.FromMap(new Dictionary<string, (Value Key, Value Val)> {
+                        ["ok"] = (Value.FromStr("ok"), Value.FromBool(false)),
+                        ["exit_code"] = (Value.FromStr("exit_code"), Value.FromInt(1)),
+                        ["stdout"] = (Value.FromStr("stdout"), Value.FromStr("")),
+                        ["stderr"] = (Value.FromStr("stderr"), Value.FromStr(ex.Message)),
+                        ["duration_ms"] = (Value.FromStr("duration_ms"), Value.FromInt(sw.ElapsedMilliseconds)),
+                    });
+                } finally {
+                    try { File.Delete(tmp); } catch {}
+                }
+            }
+            case 81: // cpu_count
+                return Value.FromInt(Environment.ProcessorCount);
+            case 82: { // thread_spawn(fn) -> int
+                var fnVal = a[0];
+                if (fnVal.Kind != ValueKind.Func) Fatal("thread_spawn() requires a function or closure");
+                int fi = fnVal.FnIdx;
+                var initArgs = new List<Value>();
+                if (fnVal.Captures != null) {
+                    foreach (var c in fnVal.Captures) initArgs.Add(CloneValue(c));
+                }
+                var initGlobals = new List<Value>(_globals.Count);
+                foreach (var g in _globals) initGlobals.Add(CloneValue(g));
+                long hid = Interlocked.Increment(ref _nextSyncId);
+                var progRef = _prog;
+                var outRef = _outWriter;
+                var task = Task.Run(() => {
+                    var errB = new StringBuilder();
+                    try {
+                        var wvm = new VM(progRef, _overrideArgs, childMode: true, outWriter: outRef, errCapture: errB, initGlobals: initGlobals);
+                        var res = wvm.RunEntry(fi, initArgs);
+                        return (CloneValue(res), (string)null);
+                    } catch (ChildExitException) {
+                        return (Value.Null, errB.Length > 0 ? errB.ToString() : "thread failed");
+                    } catch (Exception ex) {
+                        return (Value.Null, ex.Message);
+                    }
+                });
+                _threads[hid] = task;
+                return Value.FromInt(hid);
+            }
+            case 83: { // thread_join(id) -> any
+                long hid = a[0].I;
+                if (!_threads.TryGetValue(hid, out var task)) {
+                    string msg = $"[Cryo Concurrency] invalid thread handle {hid}";
+                    if (!RaiseException(Value.FromStr(msg))) Fatal(msg);
+                    return Value.Null;
+                }
+                var (res, err) = task.GetAwaiter().GetResult();
+                if (!string.IsNullOrEmpty(err)) {
+                    if (!RaiseException(Value.FromStr(err))) Fatal(err);
+                    return Value.Null;
+                }
+                return CloneValue(res);
+            }
+            case 84: { // chan_new(cap) -> int
+                int cap = (int)a[0].I;
+                long hid = Interlocked.Increment(ref _nextSyncId);
+                _chans[hid] = cap > 0
+                    ? new BlockingCollection<Value>(new ConcurrentQueue<Value>(), cap)
+                    : new BlockingCollection<Value>(new ConcurrentQueue<Value>());
+                return Value.FromInt(hid);
+            }
+            case 85: { // chan_send(ch, val) -> bool
+                if (!_chans.TryGetValue(a[0].I, out var ch)) return Value.FromBool(false);
+                try {
+                    ch.Add(CloneValue(a[1]));
+                    return Value.FromBool(true);
+                } catch {
+                    return Value.FromBool(false);
+                }
+            }
+            case 86: { // chan_recv(ch) -> any
+                if (!_chans.TryGetValue(a[0].I, out var ch)) return Value.Null;
+                try {
+                    return CloneValue(ch.Take());
+                } catch {
+                    return Value.Null;
+                }
+            }
+            case 87: { // chan_try_recv(ch) -> map
+                if (!_chans.TryGetValue(a[0].I, out var ch)) {
+                    return Value.FromMap(new Dictionary<string, (Value Key, Value Val)> {
+                        ["ok"] = (Value.FromStr("ok"), Value.FromBool(false)),
+                        ["value"] = (Value.FromStr("value"), Value.Null),
+                        ["closed"] = (Value.FromStr("closed"), Value.FromBool(true)),
+                    });
+                }
+                if (ch.TryTake(out var v)) {
+                    return Value.FromMap(new Dictionary<string, (Value Key, Value Val)> {
+                        ["ok"] = (Value.FromStr("ok"), Value.FromBool(true)),
+                        ["value"] = (Value.FromStr("value"), CloneValue(v)),
+                        ["closed"] = (Value.FromStr("closed"), Value.FromBool(false)),
+                    });
+                }
+                return Value.FromMap(new Dictionary<string, (Value Key, Value Val)> {
+                    ["ok"] = (Value.FromStr("ok"), Value.FromBool(false)),
+                    ["value"] = (Value.FromStr("value"), Value.Null),
+                    ["closed"] = (Value.FromStr("closed"), Value.FromBool(ch.IsCompleted)),
+                });
+            }
+            case 88: { // chan_close(ch)
+                if (_chans.TryGetValue(a[0].I, out var ch)) {
+                    try { ch.CompleteAdding(); } catch {}
+                }
+                return Value.Null;
+            }
+            case 89: { // mutex_new
+                long hid = Interlocked.Increment(ref _nextSyncId);
+                _mutexes[hid] = new object();
+                return Value.FromInt(hid);
+            }
+            case 90: { // mutex_lock
+                if (_mutexes.TryGetValue(a[0].I, out var lk)) Monitor.Enter(lk);
+                return Value.Null;
+            }
+            case 91: { // mutex_unlock
+                if (_mutexes.TryGetValue(a[0].I, out var lk)) Monitor.Exit(lk);
+                return Value.Null;
+            }
+            case 92: { // atomic_new
+                long hid = Interlocked.Increment(ref _nextSyncId);
+                _atomics[hid] = new long[] { a[0].I };
+                return Value.FromInt(hid);
+            }
+            case 93: { // atomic_load
+                return _atomics.TryGetValue(a[0].I, out var box) ? Value.FromInt(Volatile.Read(ref box[0])) : Value.FromInt(0);
+            }
+            case 94: { // atomic_store
+                if (_atomics.TryGetValue(a[0].I, out var box)) Volatile.Write(ref box[0], a[1].I);
+                return Value.Null;
+            }
+            case 95: { // atomic_add
+                return _atomics.TryGetValue(a[0].I, out var box) ? Value.FromInt(Interlocked.Add(ref box[0], a[1].I)) : Value.FromInt(0);
+            }
+            case 96: { // atomic_cas
+                if (!_atomics.TryGetValue(a[0].I, out var box)) return Value.FromBool(false);
+                long orig = Interlocked.CompareExchange(ref box[0], a[2].I, a[1].I);
+                return Value.FromBool(orig == a[1].I);
+            }
             default:
                 return Value.Null;
         }
     }
 
+    private static bool HasSurrogate(string s) {
+        for (int i = 0; i < s.Length; i++) if (char.IsSurrogate(s[i])) return true;
+        return false;
+    }
+
+    private static long CharLen(string s) {
+        if (!HasSurrogate(s)) return s.Length;
+        long n = 0;
+        for (int i = 0; i < s.Length; i++) {
+            if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) i++;
+            n++;
+        }
+        return n;
+    }
+
+    private static bool CharAt(string s, long idx, out string ch) {
+        if (idx < 0) { ch = ""; return false; }
+        if (!HasSurrogate(s)) {
+            if (idx >= s.Length) { ch = ""; return false; }
+            ch = s[(int)idx].ToString();
+            return true;
+        }
+        long ci = 0;
+        for (int i = 0; i < s.Length; i++) {
+            int step = (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) ? 2 : 1;
+            if (ci == idx) { ch = s.Substring(i, step); return true; }
+            i += step - 1;
+            ci++;
+        }
+        ch = "";
+        return false;
+    }
+
+    private static string CharSubstr(string s, long start, long n) {
+        if (start < 0) start = 0;
+        if (n == 0) return "";
+        if (!HasSurrogate(s)) {
+            if (start >= s.Length) return "";
+            if (n < 0) return s.Substring((int)start);
+            int take = (n < s.Length - start) ? (int)n : (s.Length - (int)start);
+            return s.Substring((int)start, take);
+        }
+        int bs = s.Length, be = s.Length;
+        long ci = 0, taken = 0;
+        bool started = false;
+        for (int i = 0; i < s.Length; ) {
+            if (!started && ci == start) { bs = i; started = true; if (n < 0) { be = s.Length; break; } }
+            if (started && n > 0) {
+                if (taken == n) { be = i; break; }
+                taken++;
+            }
+            int step = (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) ? 2 : 1;
+            i += step;
+            ci++;
+        }
+        if (!started || bs >= be) return "";
+        return s.Substring(bs, be - bs);
+    }
+
+    private static string CharSlice(string s, long start, long end) {
+        if (start < 0) start = 0;
+        if (end <= start) return "";
+        return CharSubstr(s, start, end - start);
+    }
+
+    private static long CharFind(string s, string sub) {
+        int idx = s.IndexOf(sub, StringComparison.Ordinal);
+        if (idx < 0) return -1;
+        if (!HasSurrogate(s)) return idx;
+        return CharLen(s.Substring(0, idx));
+    }
+
     private static string NativePad(string s, int width, string pad, bool atStart) {
-        if (s.Length >= width || string.IsNullOrEmpty(pad)) return s;
-        int need = width - s.Length;
+        long cur = CharLen(s);
+        long padLen = CharLen(pad);
+        if (cur >= width || padLen == 0) return s;
+        long need = width - cur;
         var sb = new StringBuilder();
-        while (sb.Length < need) sb.Append(pad);
-        string filler = sb.ToString().Substring(0, need);
+        long written = 0;
+        while (written + padLen <= need) { sb.Append(pad); written += padLen; }
+        if (written < need) sb.Append(CharSubstr(pad, 0, need - written));
+        string filler = sb.ToString();
         return atStart ? (filler + s) : (s + filler);
     }
 
@@ -1266,19 +1774,58 @@ public class VM {
 }
 
 public static class EntryPoint {
+    public static int ArgsStartIdx = 2;
+    private static byte[] EmbeddedProgram() {
+        string exe = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(exe) || !File.Exists(exe)) return null;
+        try {
+            using var fs = new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            const long trailer = 16;
+            if (fs.Length < trailer) return null;
+            fs.Seek(fs.Length - trailer, SeekOrigin.Begin);
+            byte[] tail = new byte[trailer];
+            if (fs.Read(tail, 0, (int)trailer) != trailer) return null;
+            if (Encoding.ASCII.GetString(tail, 8, 8) != "PYROBND1") return null;
+            long n = ((long)tail[0] << 56) | ((long)tail[1] << 48) | ((long)tail[2] << 40) | ((long)tail[3] << 32) |
+                     ((long)tail[4] << 24) | ((long)tail[5] << 16) | ((long)tail[6] << 8)  | (long)tail[7];
+            long avail = fs.Length - trailer;
+            if (n <= 0 || n > avail) {
+                Console.Error.WriteLine($"[Pyro VM] this executable carries a corrupt bundle: it claims {n} bytes of bytecode but only {avail} are available");
+                Environment.Exit(1);
+            }
+            fs.Seek(avail - n, SeekOrigin.Begin);
+            byte[] payload = new byte[n];
+            int read = 0;
+            while (read < n) {
+                int got = fs.Read(payload, read, (int)n - read);
+                if (got <= 0) {
+                    Console.Error.WriteLine("[Pyro VM] this executable carries an unreadable bundle");
+                    Environment.Exit(1);
+                }
+                read += got;
+            }
+            if (n < 4 || payload[0] != (byte)'P' || payload[1] != (byte)'Y' || payload[2] != (byte)'R' || payload[3] != (byte)'O') {
+                Console.Error.WriteLine("[Pyro VM] this executable carries a corrupt bundle: the payload is not Pyro bytecode");
+                Environment.Exit(1);
+            }
+            return payload;
+        } catch {
+            return null;
+        }
+    }
     public static int Main(string[] args) {
-        if (args.Length < 1) {
+        byte[] bytes = EmbeddedProgram(); if (bytes == null && args.Length < 1) {
             Console.Error.WriteLine("[Pyro VM C#] usage: pyrovm_cs program.pyro");
             return 1;
         }
 
-        string path = args[0];
-        if (!File.Exists(path)) {
+        // path handled below
+        string path = bytes == null ? args[0] : ""; if (bytes == null && !File.Exists(path)) {
             Console.Error.WriteLine("[Pyro VM C#] could not read: " + path);
             return 1;
         }
 
-        byte[] bytes = File.ReadAllBytes(path);
+        if (bytes == null) bytes = File.ReadAllBytes(path); else ArgsStartIdx = 1;
         var program = VM.Load(bytes);
         var vm = new VM(program);
         vm.Run();
