@@ -913,13 +913,37 @@ type vmChan struct {
 	closed bool
 }
 
+type vmSurface struct {
+	w    int
+	h    int
+	pix  []uint32
+	zbuf []float32
+}
+
+type workerScratch struct {
+	stack  []Value
+	locals []Value
+	frames []frame
+}
+
 var (
 	vmNextHandle atomic.Int64
-	vmSyncMu     sync.Mutex
+	vmSyncMu     sync.RWMutex
 	vmThreads    = map[int64]*vmThread{}
 	vmChans      = map[int64]*vmChan{}
 	vmMutexes    = map[int64]*sync.Mutex{}
 	vmAtomics    = map[int64]*atomic.Int64{}
+	vmFBufs      = map[int64][]float64{}
+	vmSurfs      = map[int64]*vmSurface{}
+	vmWorkerPool = sync.Pool{
+		New: func() any {
+			return &workerScratch{
+				stack:  make([]Value, stackInit),
+				locals: make([]Value, localsInit),
+				frames: make([]frame, 1, 64),
+			}
+		},
+	}
 )
 
 func cloneValue(v Value) Value {
@@ -1004,13 +1028,32 @@ func spawnOSThread(p *Program, fnVal Value, parentGlobals []Value) int64 {
 }
 
 func joinOSThread(id int64) (Value, string) {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	th, ok := vmThreads[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return vNull(), fmt.Sprintf("[Cryo Concurrency] invalid thread handle %d", id)
 	}
 	<-th.done
+	// Keep recently joined handles idempotent; prune ancient completed entries
+	// only when a long-running game loop exceeds 4096 live/completed handles.
+	vmSyncMu.RLock()
+	tooMany := len(vmThreads) > 4096
+	vmSyncMu.RUnlock()
+	if tooMany {
+		vmSyncMu.Lock()
+		cutoff := id - 1024
+		for k, v := range vmThreads {
+			if k < cutoff {
+				select {
+				case <-v.done:
+					delete(vmThreads, k)
+				default:
+				}
+			}
+		}
+		vmSyncMu.Unlock()
+	}
 	if th.errMsg != "" {
 		return vNull(), th.errMsg
 	}
@@ -1029,9 +1072,9 @@ func chanNew(cap int64) int64 {
 }
 
 func chanSend(id int64, val Value) (sent bool) {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	c, ok := vmChans[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return false
 	}
@@ -1051,9 +1094,9 @@ func chanSend(id int64, val Value) (sent bool) {
 }
 
 func chanRecv(id int64) Value {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	c, ok := vmChans[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return vNull()
 	}
@@ -1065,9 +1108,9 @@ func chanRecv(id int64) Value {
 }
 
 func chanTryRecv(id int64) Value {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	c, ok := vmChans[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return vMap(map[any]Value{"ok": vBool(false), "value": vNull(), "closed": vBool(true)})
 	}
@@ -1083,9 +1126,9 @@ func chanTryRecv(id int64) Value {
 }
 
 func chanClose(id int64) {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	c, ok := vmChans[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return
 	}
@@ -1106,18 +1149,18 @@ func mutexNew() int64 {
 }
 
 func mutexLock(id int64) {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	m, ok := vmMutexes[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if ok {
 		m.Lock()
 	}
 }
 
 func mutexUnlock(id int64) {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	m, ok := vmMutexes[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if ok {
 		m.Unlock()
 	}
@@ -1134,9 +1177,9 @@ func atomicNew(init int64) int64 {
 }
 
 func atomicLoad(id int64) int64 {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	a, ok := vmAtomics[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return 0
 	}
@@ -1144,18 +1187,18 @@ func atomicLoad(id int64) int64 {
 }
 
 func atomicStore(id, val int64) {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	a, ok := vmAtomics[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if ok {
 		a.Store(val)
 	}
 }
 
 func atomicAdd(id, delta int64) int64 {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	a, ok := vmAtomics[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return 0
 	}
@@ -1163,13 +1206,446 @@ func atomicAdd(id, delta int64) int64 {
 }
 
 func atomicCAS(id, oldVal, newVal int64) bool {
-	vmSyncMu.Lock()
+	vmSyncMu.RLock()
 	a, ok := vmAtomics[id]
-	vmSyncMu.Unlock()
+	vmSyncMu.RUnlock()
 	if !ok {
 		return false
 	}
 	return a.CompareAndSwap(oldVal, newVal)
+}
+
+// ── Phase 21: Zero-Copy Shared Typed Float Buffers & Native Graphics Surfaces ──
+
+func fbufNew(n int64) int64 {
+	if n < 0 {
+		n = 0
+	}
+	id := vmNextHandle.Add(1)
+	buf := make([]float64, int(n))
+	vmSyncMu.Lock()
+	vmFBufs[id] = buf
+	vmSyncMu.Unlock()
+	return id
+}
+
+func fbufGet(id, idx int64) float64 {
+	vmSyncMu.RLock()
+	buf, ok := vmFBufs[id]
+	vmSyncMu.RUnlock()
+	if !ok || idx < 0 || int(idx) >= len(buf) {
+		return 0.0
+	}
+	return buf[idx]
+}
+
+func fbufSet(id, idx int64, val float64) {
+	vmSyncMu.RLock()
+	buf, ok := vmFBufs[id]
+	vmSyncMu.RUnlock()
+	if !ok || idx < 0 || int(idx) >= len(buf) {
+		return
+	}
+	buf[idx] = val
+}
+
+func fbufLen(id int64) int64 {
+	vmSyncMu.RLock()
+	buf, ok := vmFBufs[id]
+	vmSyncMu.RUnlock()
+	if !ok {
+		return 0
+	}
+	return int64(len(buf))
+}
+
+func fbufFree(id int64) {
+	vmSyncMu.Lock()
+	delete(vmFBufs, id)
+	vmSyncMu.Unlock()
+}
+
+func blendARGB(dst, src uint32) uint32 {
+	sa := (src >> 24) & 0xFF
+	if sa == 255 {
+		return src
+	}
+	if sa == 0 {
+		return dst
+	}
+	inv := 255 - sa
+	sr, sg, sb := (src>>16)&0xFF, (src>>8)&0xFF, src&0xFF
+	dr, dg, db := (dst>>16)&0xFF, (dst>>8)&0xFF, dst&0xFF
+	da := (dst >> 24) & 0xFF
+	or := (sr*sa + dr*inv + 127) / 255
+	og := (sg*sa + dg*inv + 127) / 255
+	ob := (sb*sa + db*inv + 127) / 255
+	oa := sa + (da*inv+127)/255
+	if oa > 255 {
+		oa = 255
+	}
+	return (oa << 24) | (or << 16) | (og << 8) | ob
+}
+
+func surfNew(w, h int64) int64 {
+	if w < 1 {
+		w = 1
+	}
+	if h < 1 {
+		h = 1
+	}
+	n := int(w * h)
+	z := make([]float32, n)
+	inf := float32(math.Inf(1))
+	for i := range z {
+		z[i] = inf
+	}
+	s := &vmSurface{
+		w:    int(w),
+		h:    int(h),
+		pix:  make([]uint32, n),
+		zbuf: z,
+	}
+	id := vmNextHandle.Add(1)
+	vmSyncMu.Lock()
+	vmSurfs[id] = s
+	vmSyncMu.Unlock()
+	return id
+}
+
+func surfLookup(id int64) *vmSurface {
+	vmSyncMu.RLock()
+	s := vmSurfs[id]
+	vmSyncMu.RUnlock()
+	return s
+}
+
+func surfClear(id int64, col uint32) {
+	s := surfLookup(id)
+	if s == nil {
+		return
+	}
+	pix := s.pix
+	for i := range pix {
+		pix[i] = col
+	}
+	z := s.zbuf
+	inf := float32(math.Inf(1))
+	for i := range z {
+		z[i] = inf
+	}
+}
+
+func surfSet(id, x, y int64, col uint32) {
+	s := surfLookup(id)
+	if s == nil || x < 0 || y < 0 || int(x) >= s.w || int(y) >= s.h {
+		return
+	}
+	idx := int(y)*s.w + int(x)
+	s.pix[idx] = blendARGB(s.pix[idx], col)
+}
+
+func surfGet(id, x, y int64) int64 {
+	s := surfLookup(id)
+	if s == nil || x < 0 || y < 0 || int(x) >= s.w || int(y) >= s.h {
+		return 0
+	}
+	return int64(s.pix[int(y)*s.w+int(x)])
+}
+
+func surfRect(id, x, y, rw, rh int64, col uint32) {
+	s := surfLookup(id)
+	if s == nil || rw <= 0 || rh <= 0 {
+		return
+	}
+	x0, y0 := int(x), int(y)
+	x1, y1 := x0+int(rw), y0+int(rh)
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	if x1 > s.w {
+		x1 = s.w
+	}
+	if y1 > s.h {
+		y1 = s.h
+	}
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	sa := (col >> 24) & 0xFF
+	if sa == 0 {
+		return
+	}
+	pix := s.pix
+	w := s.w
+	if sa == 255 {
+		for py := y0; py < y1; py++ {
+			row := pix[py*w+x0 : py*w+x1]
+			for i := range row {
+				row[i] = col
+			}
+		}
+	} else {
+		for py := y0; py < y1; py++ {
+			base := py * w
+			for px := x0; px < x1; px++ {
+				pix[base+px] = blendARGB(pix[base+px], col)
+			}
+		}
+	}
+}
+
+func surfLine(id, x0, y0, x1, y1 int64, col uint32) {
+	s := surfLookup(id)
+	if s == nil {
+		return
+	}
+	dx := x1 - x0
+	if dx < 0 {
+		dx = -dx
+	}
+	dy := y1 - y0
+	if dy < 0 {
+		dy = -dy
+	}
+	sx := int64(1)
+	if x0 > x1 {
+		sx = -1
+	}
+	sy := int64(1)
+	if y0 > y1 {
+		sy = -1
+	}
+	err := dx - dy
+	x, y := x0, y0
+	for {
+		if x >= 0 && y >= 0 && int(x) < s.w && int(y) < s.h {
+			idx := int(y)*s.w + int(x)
+			s.pix[idx] = blendARGB(s.pix[idx], col)
+		}
+		if x == x1 && y == y1 {
+			break
+		}
+		e2 := err * 2
+		if e2 > -dy {
+			err -= dy
+			x += sx
+		}
+		if e2 < dx {
+			err += dx
+			y += sy
+		}
+	}
+}
+
+func surfCircle(id, cx, cy, r int64, col uint32) {
+	s := surfLookup(id)
+	if s == nil || r < 0 {
+		return
+	}
+	sa := (col >> 24) & 0xFF
+	if sa == 0 {
+		return
+	}
+	y0 := int(cy - r)
+	y1 := int(cy + r)
+	if y0 < 0 {
+		y0 = 0
+	}
+	if y1 >= s.h {
+		y1 = s.h - 1
+	}
+	r2 := r * r
+	pix := s.pix
+	w := s.w
+	for py := y0; py <= y1; py++ {
+		dy := int64(py) - cy
+		rem := r2 - dy*dy
+		if rem < 0 {
+			continue
+		}
+		span := int(math.Sqrt(float64(rem)))
+		x0 := int(cx) - span
+		x1 := int(cx) + span
+		if x0 < 0 {
+			x0 = 0
+		}
+		if x1 >= w {
+			x1 = w - 1
+		}
+		base := py * w
+		if sa == 255 {
+			for px := x0; px <= x1; px++ {
+				pix[base+px] = col
+			}
+		} else {
+			for px := x0; px <= x1; px++ {
+				pix[base+px] = blendARGB(pix[base+px], col)
+			}
+		}
+	}
+}
+
+func surfTri(id int64, coords Value, col uint32) {
+	s := surfLookup(id)
+	if s == nil || coords.k != kArray || coords.arr == nil {
+		return
+	}
+	arr := *coords.arr
+	if len(arr) < 6 {
+		return
+	}
+	sa := (col >> 24) & 0xFF
+	if sa == 0 {
+		return
+	}
+	useZ := len(arr) >= 9
+	var x0, y0, z0, x1, y1, z1, x2, y2, z2 float64
+	if useZ {
+		x0, y0, z0 = arr[0].asFloat(), arr[1].asFloat(), arr[2].asFloat()
+		x1, y1, z1 = arr[3].asFloat(), arr[4].asFloat(), arr[5].asFloat()
+		x2, y2, z2 = arr[6].asFloat(), arr[7].asFloat(), arr[8].asFloat()
+	} else {
+		x0, y0 = arr[0].asFloat(), arr[1].asFloat()
+		x1, y1 = arr[2].asFloat(), arr[3].asFloat()
+		x2, y2 = arr[4].asFloat(), arr[5].asFloat()
+	}
+	area := (x1-x0)*(y2-y0) - (y1-y0)*(x2-x0)
+	if area == 0 {
+		return
+	}
+	// Ensure consistent winding for edge function sign
+	if area < 0 {
+		x1, x2 = x2, x1
+		y1, y2 = y2, y1
+		z1, z2 = z2, z1
+		area = -area
+	}
+	invArea := 1.0 / area
+	minX := int(math.Floor(math.Min(x0, math.Min(x1, x2))))
+	maxX := int(math.Ceil(math.Max(x0, math.Max(x1, x2))))
+	minY := int(math.Floor(math.Min(y0, math.Min(y1, y2))))
+	maxY := int(math.Ceil(math.Max(y0, math.Max(y1, y2))))
+	if minX < 0 {
+		minX = 0
+	}
+	if minY < 0 {
+		minY = 0
+	}
+	if maxX >= s.w {
+		maxX = s.w - 1
+	}
+	if maxY >= s.h {
+		maxY = s.h - 1
+	}
+	pix := s.pix
+	zbuf := s.zbuf
+	w := s.w
+	for py := minY; py <= maxY; py++ {
+		fy := float64(py) + 0.5
+		base := py * w
+		for px := minX; px <= maxX; px++ {
+			fx := float64(px) + 0.5
+			w0 := (x2-x1)*(fy-y1) - (y2-y1)*(fx-x1)
+			w1 := (x0-x2)*(fy-y2) - (y0-y2)*(fx-x2)
+			w2 := (x1-x0)*(fy-y0) - (y1-y0)*(fx-x0)
+			if w0 >= 0 && w1 >= 0 && w2 >= 0 {
+				idx := base + px
+				if useZ {
+					z := float32((w0*z0 + w1*z1 + w2*z2) * invArea)
+					if z >= zbuf[idx] {
+						continue
+					}
+					zbuf[idx] = z
+				}
+				pix[idx] = blendARGB(pix[idx], col)
+			}
+		}
+	}
+}
+
+func surfBlit(dstID, srcID, dx, dy int64) {
+	dst := surfLookup(dstID)
+	src := surfLookup(srcID)
+	if dst == nil || src == nil {
+		return
+	}
+	sx0, sy0 := 0, 0
+	dx0, dy0 := int(dx), int(dy)
+	cw, ch := src.w, src.h
+	if dx0 < 0 {
+		sx0 = -dx0
+		cw += dx0
+		dx0 = 0
+	}
+	if dy0 < 0 {
+		sy0 = -dy0
+		ch += dy0
+		dy0 = 0
+	}
+	if dx0+cw > dst.w {
+		cw = dst.w - dx0
+	}
+	if dy0+ch > dst.h {
+		ch = dst.h - dy0
+	}
+	if cw <= 0 || ch <= 0 {
+		return
+	}
+	for row := 0; row < ch; row++ {
+		sBase := (sy0+row)*src.w + sx0
+		dBase := (dy0+row)*dst.w + dx0
+		for col := 0; col < cw; col++ {
+			c := src.pix[sBase+col]
+			if (c >> 24) == 0 {
+				continue
+			}
+			dst.pix[dBase+col] = blendARGB(dst.pix[dBase+col], c)
+		}
+	}
+}
+
+func surfSaveBMP(id int64, path string) bool {
+	capFS(false, path, "surf_save_bmp()")
+	s := surfLookup(id)
+	if s == nil {
+		return false
+	}
+	w, h := s.w, s.h
+	rowStride := (w*3 + 3) &^ 3
+	imgSize := rowStride * h
+	fileSize := 54 + imgSize
+	buf := make([]byte, fileSize)
+	buf[0], buf[1] = 'B', 'M'
+	binary.LittleEndian.PutUint32(buf[2:6], uint32(fileSize))
+	binary.LittleEndian.PutUint32(buf[10:14], 54)
+	binary.LittleEndian.PutUint32(buf[14:18], 40)
+	binary.LittleEndian.PutUint32(buf[18:22], uint32(w))
+	binary.LittleEndian.PutUint32(buf[22:26], uint32(h))
+	binary.LittleEndian.PutUint16(buf[26:28], 1)
+	binary.LittleEndian.PutUint16(buf[28:30], 24)
+	binary.LittleEndian.PutUint32(buf[34:38], uint32(imgSize))
+	pix := s.pix
+	for y := 0; y < h; y++ {
+		srcRow := (h - 1 - y) * w
+		dstOff := 54 + y*rowStride
+		for x := 0; x < w; x++ {
+			c := pix[srcRow+x]
+			buf[dstOff+x*3+0] = byte(c & 0xFF)
+			buf[dstOff+x*3+1] = byte((c >> 8) & 0xFF)
+			buf[dstOff+x*3+2] = byte((c >> 16) & 0xFF)
+		}
+	}
+	return os.WriteFile(path, buf, 0644) == nil
+}
+
+func surfFree(id int64) {
+	vmSyncMu.Lock()
+	delete(vmSurfs, id)
+	vmSyncMu.Unlock()
 }
 
 func fatal(msg string) {
@@ -1843,18 +2319,35 @@ func runEntryImpl(p *Program, entryFn int, initArgs []Value, initGlobals []Value
 		fatal(msg)
 	}
 	code := p.code
-	stack := make([]Value, stackInit)
+	var stack []Value
+	var localsPool []Value
+	var frames []frame
+	if isWorker {
+		ws := vmWorkerPool.Get().(*workerScratch)
+		stack = ws.stack
+		localsPool = ws.locals
+		frames = ws.frames[:1]
+		defer func() {
+			clear(stack)
+			clear(localsPool)
+			clear(frames)
+			ws.stack = stack
+			ws.locals = localsPool
+			ws.frames = frames[:1]
+			vmWorkerPool.Put(ws)
+		}()
+	} else {
+		stack = make([]Value, stackInit)
+		localsPool = make([]Value, localsInit)
+		frames = make([]frame, 1, 64)
+	}
 	sp := 0
-	// Pre-allocated flat locals pool (starts small in L1 cache, doubles on demand)
-	// eliminates per-call heap allocations during deep recursion.
-	localsPool := make([]Value, localsInit)
 
 	main := p.funcs[entryFn]
 	checkLocals(0, int(main.nlocals))
 	if int(main.nlocals) > len(localsPool) {
 		localsPool = growLocals(localsPool, int(main.nlocals), nil)
 	}
-	frames := make([]frame, 1, 64)
 	frames[0] = frame{retpc: -1, locals: localsPool[0:main.nlocals], fn: entryFn, localsBase: 0}
 	curLocals := frames[0].locals
 	if len(initArgs) > 0 {
@@ -3295,6 +3788,63 @@ func native(id int, a []Value) Value {
 		return vInt(atomicAdd(nativeInt(a[0]), nativeInt(a[1])))
 	case 96: // atomic_cas(a, old, new) -> bool
 		return vBool(atomicCAS(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2])))
+	// ── Phase 21: game-engine math, shared typed buffers & native graphics ──
+	case 97: // sin(x)
+		return vFloat(math.Sin(a[0].asFloat()))
+	case 98: // cos(x)
+		return vFloat(math.Cos(a[0].asFloat()))
+	case 99: // tan(x)
+		return vFloat(math.Tan(a[0].asFloat()))
+	case 100: // atan2(y, x)
+		return vFloat(math.Atan2(a[0].asFloat(), a[1].asFloat()))
+	case 101: // exp(x)
+		return vFloat(math.Exp(a[0].asFloat()))
+	case 102: // log(x)
+		return vFloat(math.Log(a[0].asFloat()))
+	case 103: // monotonic_us()
+		return vInt(time.Since(vmStartTime).Microseconds())
+	case 104: // fbuf_new(len) -> int
+		return vInt(fbufNew(nativeInt(a[0])))
+	case 105: // fbuf_get(h, idx) -> number
+		return vFloat(fbufGet(nativeInt(a[0]), nativeInt(a[1])))
+	case 106: // fbuf_set(h, idx, val) -> null
+		fbufSet(nativeInt(a[0]), nativeInt(a[1]), a[2].asFloat())
+		return vNull()
+	case 107: // fbuf_len(h) -> int
+		return vInt(fbufLen(nativeInt(a[0])))
+	case 108: // fbuf_free(h) -> null
+		fbufFree(nativeInt(a[0]))
+		return vNull()
+	case 109: // surf_new(w, h) -> int
+		return vInt(surfNew(nativeInt(a[0]), nativeInt(a[1])))
+	case 110: // surf_clear(s, argb) -> null
+		surfClear(nativeInt(a[0]), uint32(nativeInt(a[1])))
+		return vNull()
+	case 111: // surf_set(s, x, y, argb) -> null
+		surfSet(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2]), uint32(nativeInt(a[3])))
+		return vNull()
+	case 112: // surf_get(s, x, y) -> int
+		return vInt(surfGet(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2])))
+	case 113: // surf_rect(s, x, y, w, h, argb) -> null
+		surfRect(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2]), nativeInt(a[3]), nativeInt(a[4]), uint32(nativeInt(a[5])))
+		return vNull()
+	case 114: // surf_line(s, x0, y0, x1, y1, argb) -> null
+		surfLine(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2]), nativeInt(a[3]), nativeInt(a[4]), uint32(nativeInt(a[5])))
+		return vNull()
+	case 115: // surf_circle(s, cx, cy, r, argb) -> null
+		surfCircle(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2]), nativeInt(a[3]), uint32(nativeInt(a[4])))
+		return vNull()
+	case 116: // surf_tri(s, coords, argb) -> null
+		surfTri(nativeInt(a[0]), a[1], uint32(nativeInt(a[2])))
+		return vNull()
+	case 117: // surf_blit(dst, src, dx, dy) -> null
+		surfBlit(nativeInt(a[0]), nativeInt(a[1]), nativeInt(a[2]), nativeInt(a[3]))
+		return vNull()
+	case 118: // surf_save_bmp(s, path) -> bool
+		return vBool(surfSaveBMP(nativeInt(a[0]), a[1].String()))
+	case 119: // surf_free(s) -> null
+		surfFree(nativeInt(a[0]))
+		return vNull()
 
 	}
 	fatal(fmt.Sprintf("unknown native builtin: id=%d", id))
