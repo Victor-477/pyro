@@ -1563,6 +1563,7 @@ public class VM {
             case 103: return Value.FromInt((long)(_monoSw.ElapsedTicks * 1_000_000L / System.Diagnostics.Stopwatch.Frequency));
             case 104: { // fbuf_new
                 long n = a[0].I < 0 ? 0 : a[0].I;
+                if (n > 16777216) Fatal($"[Cryo Security] ResourceLimit: fbuf_new({n}) exceeds max elements (16777216)");
                 long hid = Interlocked.Increment(ref _nextSyncId);
                 _fbufs[hid] = new double[n];
                 return Value.FromInt(hid);
@@ -1580,8 +1581,11 @@ public class VM {
             case 107: return Value.FromInt(_fbufs.TryGetValue(a[0].I, out var fbl) ? fbl.Length : 0);
             case 108: { _fbufs.TryRemove(a[0].I, out _); return Value.Null; }
             case 109: { // surf_new
+                long sw = a[0].I < 1 ? 1 : a[0].I, sh = a[1].I < 1 ? 1 : a[1].I;
+                if (sw > 8192 || sh > 8192 || sw * sh > 16777216)
+                    Fatal($"[Cryo Security] ResourceLimit: surf_new({sw}, {sh}) exceeds safe limit (8192x8192 / 16777216 px)");
                 long hid = Interlocked.Increment(ref _nextSyncId);
-                _surfs[hid] = new VmSurface((int)a[0].I, (int)a[1].I);
+                _surfs[hid] = new VmSurface((int)sw, (int)sh);
                 return Value.FromInt(hid);
             }
             case 110: { // surf_clear

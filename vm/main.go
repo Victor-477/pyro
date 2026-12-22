@@ -12,6 +12,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -148,25 +149,93 @@ func denied(what, capability, subject string) {
 		" — grant it with " + capability + " in PYRO_POLICY")
 }
 
-// pathAllowed: the cleaned absolute path must sit inside one of the granted
-// roots. Cleaning first is what stops "./data/../../etc/passwd" walking out of
-// a granted directory.
-func pathAllowed(roots []string, target string) bool {
+// Phase 23 — Hard security & anti-exploit resource limits.
+const (
+	maxThreadsLimit   = 128
+	maxChildDepth     = 8
+	maxFBufElems      = 16 * 1024 * 1024 // 128 MB max per fbuf
+	maxFBufHandles    = 256
+	maxSurfDim        = 8192
+	maxSurfPixels     = 16 * 1024 * 1024 // 16 megapixels max
+	maxSurfHandles    = 128
+	maxChanCap        = 65536
+	maxChanHandles    = 1024
+	maxRepeatBytes    = 32 * 1024 * 1024 // 32 MB max string repeat
+	maxHTTPRespBytes  = 32 * 1024 * 1024 // 32 MB max HTTP body
+	maxPolyglotBytes  = 16 * 1024 * 1024 // 16 MB max stdout/stderr
+	polyglotTimeout   = 30 * time.Second
+)
+
+var (
+	vmMaxSteps   int64
+	vmTimeoutMs  int64
+	vmDeadline   time.Time
+)
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	rem := l.max - l.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			l.buf.Write(p[:rem])
+		} else {
+			l.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func resolveRealPath(target string) (string, bool) {
+	if strings.ContainsRune(target, 0) {
+		return "", false
+	}
 	abs, err := filepath.Abs(target)
 	if err != nil {
-		return false
+		return "", false
 	}
 	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = filepath.Clean(resolved)
+	} else {
+		// Target may not exist yet (e.g. write_file): resolve its parent dir
+		// so a symlinked directory cannot escape a granted root.
+		dir := filepath.Dir(abs)
+		base := filepath.Base(abs)
+		if rdir, derr := filepath.EvalSymlinks(dir); derr == nil {
+			abs = filepath.Clean(filepath.Join(rdir, base))
+		}
+	}
+	return abs, true
+}
+
+// pathAllowed: the cleaned, symlink-resolved absolute path must sit inside one
+// of the granted roots. Rejects NUL bytes, symlink escapes, and case-bypass on Windows.
+func pathAllowed(roots []string, target string) bool {
+	abs, ok := resolveRealPath(target)
+	if !ok {
+		return false
+	}
+	cmpAbs := abs
+	if runtime.GOOS == "windows" {
+		cmpAbs = strings.ToLower(cmpAbs)
+	}
 	for _, r := range roots {
 		if r == "*" {
 			return true
 		}
-		ra, err := filepath.Abs(r)
-		if err != nil {
+		ra, rok := resolveRealPath(r)
+		if !rok {
 			continue
 		}
-		ra = filepath.Clean(ra)
-		if abs == ra || strings.HasPrefix(abs, ra+string(filepath.Separator)) {
+		cmpRa := ra
+		if runtime.GOOS == "windows" {
+			cmpRa = strings.ToLower(cmpRa)
+		}
+		if cmpAbs == cmpRa || strings.HasPrefix(cmpAbs, cmpRa+string(filepath.Separator)) {
 			return true
 		}
 	}
@@ -195,6 +264,9 @@ func hostOf(rawurl string) string {
 
 // The five gates. Each aborts with a message naming the capability.
 func capFS(read bool, path, what string) {
+	if strings.ContainsRune(path, 0) {
+		fatal("[Cryo Security] InvalidPath: NUL byte rejected in " + what)
+	}
 	if !sandboxed && !policy.active && !artifact.active {
 		return
 	}
@@ -980,6 +1052,9 @@ func cloneValue(v Value) Value {
 }
 
 func spawnOSThread(p *Program, fnVal Value, parentGlobals []Value) int64 {
+	if activeOSThreads.Load() >= maxThreadsLimit {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: maximum concurrent threads (%d) exceeded", maxThreadsLimit))
+	}
 	if fnVal.k != kFunc {
 		fatal("thread_spawn() requires a function or closure")
 	}
@@ -1063,6 +1138,15 @@ func joinOSThread(id int64) (Value, string) {
 func chanNew(cap int64) int64 {
 	if cap < 0 {
 		cap = 0
+	}
+	if cap > maxChanCap {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: channel capacity %d exceeds limit (%d)", cap, maxChanCap))
+	}
+	vmSyncMu.RLock()
+	tooMany := len(vmChans) >= maxChanHandles
+	vmSyncMu.RUnlock()
+	if tooMany {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: maximum channels (%d) exceeded", maxChanHandles))
 	}
 	id := vmNextHandle.Add(1)
 	vmSyncMu.Lock()
@@ -1221,6 +1305,15 @@ func fbufNew(n int64) int64 {
 	if n < 0 {
 		n = 0
 	}
+	if n > maxFBufElems {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: fbuf_new(%d) exceeds max elements (%d)", n, maxFBufElems))
+	}
+	vmSyncMu.RLock()
+	tooMany := len(vmFBufs) >= maxFBufHandles
+	vmSyncMu.RUnlock()
+	if tooMany {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: maximum fbuf handles (%d) exceeded", maxFBufHandles))
+	}
 	id := vmNextHandle.Add(1)
 	buf := make([]float64, int(n))
 	vmSyncMu.Lock()
@@ -1293,6 +1386,15 @@ func surfNew(w, h int64) int64 {
 	}
 	if h < 1 {
 		h = 1
+	}
+	if w > maxSurfDim || h > maxSurfDim || w*h > maxSurfPixels {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: surf_new(%d, %d) exceeds safe limit (%dx%d / %d px)", w, h, maxSurfDim, maxSurfDim, maxSurfPixels))
+	}
+	vmSyncMu.RLock()
+	tooMany := len(vmSurfs) >= maxSurfHandles
+	vmSyncMu.RUnlock()
+	if tooMany {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: maximum surface handles (%d) exceeded", maxSurfHandles))
 	}
 	n := int(w * h)
 	z := make([]float32, n)
@@ -1884,6 +1986,8 @@ func runPolyglotExec(lang, code, inputJSON string) Value {
 		})
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), polyglotTimeout)
+	defer cancel()
 	var cmd *exec.Cmd
 	switch l {
 	case "python", "py":
@@ -1893,47 +1997,54 @@ func runPolyglotExec(lang, code, inputJSON string) Value {
 		} else if _, err := exec.LookPath(pyBin); err != nil {
 			pyBin = "python"
 		}
-		cmd = exec.Command(pyBin, tmpPath)
+		cmd = exec.CommandContext(ctx, pyBin, tmpPath)
 	case "node", "js", "javascript":
-		cmd = exec.Command("node", tmpPath)
+		cmd = exec.CommandContext(ctx, "node", tmpPath)
 	case "go":
-		cmd = exec.Command("go", "run", tmpPath)
+		cmd = exec.CommandContext(ctx, "go", "run", tmpPath)
 	case "shell", "sh", "powershell", "bash":
 		if runtime.GOOS == "windows" {
-			cmd = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpPath)
+			cmd = exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpPath)
 		} else {
-			cmd = exec.Command("sh", tmpPath)
+			cmd = exec.CommandContext(ctx, "sh", tmpPath)
 		}
 	}
 
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
+	outBuf := &limitedBuffer{max: maxPolyglotBytes}
+	errBuf := &limitedBuffer{max: maxPolyglotBytes}
+	cmd.Stdout = outBuf
+	cmd.Stderr = errBuf
 	cmd.Stdin = strings.NewReader(inputJSON)
 	cmd.Env = append(os.Environ(), "CRYO_INPUT="+inputJSON, "PYTHONIOENCODING=utf-8")
 
 	err = cmd.Run()
 	var exitCode int64 = 0
-	if err != nil {
+	if ctx.Err() == context.DeadlineExceeded {
+		exitCode = 124
+		errBuf.buf.WriteString("[Cryo Security] ResourceLimit: polyglot_exec() timed out after 30s")
+	} else if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			exitCode = int64(ee.ExitCode())
 		} else {
 			exitCode = 1
-			if errBuf.Len() == 0 {
-				errBuf.WriteString(err.Error())
+			if errBuf.buf.Len() == 0 {
+				errBuf.buf.WriteString(err.Error())
 			}
 		}
 	}
 	return vMap(map[any]Value{
 		"ok":          vBool(exitCode == 0),
 		"exit_code":   vInt(exitCode),
-		"stdout":      vStr(outBuf.String()),
-		"stderr":      vStr(errBuf.String()),
+		"stdout":      vStr(outBuf.buf.String()),
+		"stderr":      vStr(errBuf.buf.String()),
 		"duration_ms": vInt(time.Since(t0).Milliseconds()),
 	})
 }
 
 func runChildPyro(path string, childArgs []string) (rc int64) {
+	if childDepth >= maxChildDepth {
+		fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: maximum nested .pyro depth (%d) exceeded", maxChildDepth))
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "[Pyro VM] run_pyro: could not read: "+err.Error())
@@ -2487,7 +2598,19 @@ func runEntryImpl(p *Program, entryFn int, initArgs []Value, initGlobals []Value
 	profSet(p.entryFn)
 	defer profEnd(p.funcs)
 
+	limitsOn := vmMaxSteps > 0 || vmTimeoutMs > 0
+	var stepCount int64 = 0
+
 	for {
+		if limitsOn {
+			stepCount++
+			if vmMaxSteps > 0 && stepCount > vmMaxSteps {
+				abort(fmt.Sprintf("[Cryo Security] ResourceLimit: instruction budget (%d) exceeded", vmMaxSteps))
+			}
+			if vmTimeoutMs > 0 && (stepCount&4095) == 0 && time.Now().After(vmDeadline) {
+				abort(fmt.Sprintf("[Cryo Security] ResourceLimit: execution timeout (%d ms) exceeded", vmTimeoutMs))
+			}
+		}
 		// 11.25 — the debugger's only per-instruction cost. dbgOn is false in
 		// every normal run, and `continue` with no breakpoints set turns it
 		// back off, so a debugged program runs at full speed once it is past
@@ -3009,7 +3132,7 @@ func httpGet(url string) string {
 		return ""
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPRespBytes))
 	if err != nil {
 		return ""
 	}
@@ -3024,7 +3147,7 @@ func httpPost(url, body string) string {
 		return ""
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPRespBytes))
 	if err != nil {
 		return ""
 	}
@@ -3179,14 +3302,10 @@ func native(id int, a []Value) Value {
 		}
 		return goToValue(raw)
 	case 24: // http_get(url) -> body (string); "" in case of error
-		if sandboxed {
-			capNet(a[0].String(), "http_get()")
-		}
+		capNet(a[0].String(), "http_get()")
 		return vStr(httpGet(a[0].String()))
 	case 25: // http_post(url, body) -> response body (string)
-		if sandboxed {
-			capNet(a[0].String(), "http_post()")
-		}
+		capNet(a[0].String(), "http_post()")
 		return vStr(httpPost(a[0].String(), a[1].String()))
 	case 26: // sleep(ms) -> pause; returns null
 		ms := a[0].i
@@ -3286,12 +3405,16 @@ func native(id int, a []Value) Value {
 		return vBool(strings.HasPrefix(a[0].String(), a[1].String()))
 	case 36: // ends_with(s, suffix) -> bool
 		return vBool(strings.HasSuffix(a[0].String(), a[1].String()))
-	case 37: // repeat(s, n) -> string  (n<0 treated as 0)
+	case 37: // repeat(s, n) -> string  (n<0 treated as 0, bounded to prevent OOM)
 		n := nativeInt(a[1])
 		if n < 0 {
 			n = 0
 		}
-		return vStr(strings.Repeat(a[0].String(), int(n)))
+		sv := a[0].String()
+		if len(sv) > 0 && n > int64(maxRepeatBytes/len(sv)) {
+			fatal(fmt.Sprintf("[Cryo Security] ResourceLimit: repeat() output exceeds %d bytes", maxRepeatBytes))
+		}
+		return vStr(strings.Repeat(sv, int(n)))
 	case 38: // sort(arr) -> new array sorted ascending (stable)
 		if a[0].k != kArray {
 			fatal("sort() expects an array")
@@ -4144,6 +4267,20 @@ func main() {
 			profOut = val
 		case "--key":
 			keySpec = val
+		case "--sandbox":
+			sandboxed = true
+		case "--max-steps":
+			n, err := strconv.ParseInt(val, 10, 64)
+			if err != nil || n < 0 {
+				fatal("--max-steps needs a non-negative integer, got " + val)
+			}
+			vmMaxSteps = n
+		case "--timeout-ms":
+			n, err := strconv.ParseInt(val, 10, 64)
+			if err != nil || n < 0 {
+				fatal("--timeout-ms needs a non-negative integer, got " + val)
+			}
+			vmTimeoutMs = n
 		case "--help", "-h":
 			fmt.Print(usage)
 			return
@@ -4182,6 +4319,23 @@ func main() {
 	}
 	if os.Getenv("PYRO_SANDBOX") == "1" {
 		sandboxed = true
+	}
+	if vmMaxSteps == 0 {
+		if sv := os.Getenv("PYRO_MAX_STEPS"); sv != "" {
+			if n, err := strconv.ParseInt(sv, 10, 64); err == nil && n > 0 {
+				vmMaxSteps = n
+			}
+		}
+	}
+	if vmTimeoutMs == 0 {
+		if tv := os.Getenv("PYRO_TIMEOUT_MS"); tv != "" {
+			if n, err := strconv.ParseInt(tv, 10, 64); err == nil && n > 0 {
+				vmTimeoutMs = n
+			}
+		}
+	}
+	if vmTimeoutMs > 0 {
+		vmDeadline = time.Now().Add(time.Duration(vmTimeoutMs) * time.Millisecond)
 	}
 	// progArgs was set above, where the program was chosen: a BUNDLED
 	// executable consumes no file argument, so re-slicing here would eat

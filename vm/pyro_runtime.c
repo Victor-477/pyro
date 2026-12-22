@@ -3703,7 +3703,8 @@ Value native(int id, Value* a, int argc) {
                 if (id == 104) {
                     int64_t n = (a[0].kind == VAL_INT) ? a[0].as.i : (int64_t)value_as_float(a[0]);
                     if (n < 0) n = 0;
-                    if (g_nfbufs >= 256) return val_int(0);
+                    if (n > 16777216) { fatal("[Cryo Security] ResourceLimit: fbuf_new exceeds max elements (16777216)"); return val_int(0); }
+                    if (g_nfbufs >= 256) { fatal("[Cryo Security] ResourceLimit: maximum fbuf handles (256) exceeded"); return val_int(0); }
                     int idx = g_nfbufs++;
                     g_fbufs[idx].data = (double*)calloc((size_t)(n > 0 ? n : 1), sizeof(double));
                     g_fbufs[idx].len = n;
@@ -3731,10 +3732,15 @@ Value native(int id, Value* a, int argc) {
                     return val_null();
                 }
                 if (id == 109) {
-                    int w = (int)a[0].as.i, hh = (int)a[1].as.i;
-                    if (w < 1) w = 1;
-                    if (hh < 1) hh = 1;
-                    if (g_nsurfs >= 128) return val_int(0);
+                    int64_t w64 = a[0].as.i, h64 = a[1].as.i;
+                    if (w64 < 1) w64 = 1;
+                    if (h64 < 1) h64 = 1;
+                    if (w64 > 8192 || h64 > 8192 || w64 * h64 > 16777216) {
+                        fatal("[Cryo Security] ResourceLimit: surf_new exceeds safe limit (8192x8192 / 16777216 px)");
+                        return val_int(0);
+                    }
+                    int w = (int)w64, hh = (int)h64;
+                    if (g_nsurfs >= 128) { fatal("[Cryo Security] ResourceLimit: maximum surface handles (128) exceeded"); return val_int(0); }
                     int idx = g_nsurfs++;
                     size_t np = (size_t)w * (size_t)hh;
                     g_surfs[idx].w = w; g_surfs[idx].h = hh;
