@@ -3897,6 +3897,62 @@ Value native(int id, Value* a, int argc) {
                 }
                 return val_null();
             }
+        case 120: case 121: case 122: case 123: case 124: case 125:
+            {
+                /* Phase 26: production crypto (120=sha512, 121=pbkdf2_sha256,
+                 * 122=aes_gcm_encrypt, 123=aes_gcm_decrypt, 124=base64url_encode,
+                 * 125=base64url_decode). Base64URL runs natively in C99; AES-GCM/
+                 * SHA-512/PBKDF2 require the Go/C# VM or linked crypto library. */
+                if (id == 124) {
+                    static const char B64U[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+                    char* s = val_to_cstr(a[0]);
+                    size_t n = strlen(s);
+                    char* out = (char*)malloc((n * 4) / 3 + 8);
+                    size_t oi = 0, i = 0;
+                    while (i < n) {
+                        uint32_t v = ((uint32_t)(unsigned char)s[i]) << 16;
+                        int rem = (int)(n - i);
+                        if (rem > 1) v |= ((uint32_t)(unsigned char)s[i + 1]) << 8;
+                        if (rem > 2) v |= ((uint32_t)(unsigned char)s[i + 2]);
+                        out[oi++] = B64U[(v >> 18) & 63];
+                        out[oi++] = B64U[(v >> 12) & 63];
+                        if (rem > 1) out[oi++] = B64U[(v >> 6) & 63];
+                        if (rem > 2) out[oi++] = B64U[v & 63];
+                        i += 3;
+                    }
+                    out[oi] = '\0';
+                    Value r = val_str_take(out);
+                    free(s);
+                    return r;
+                }
+                if (id == 125) {
+                    char* s = val_to_cstr(a[0]);
+                    size_t n = strlen(s);
+                    while (n > 0 && s[n - 1] == '=') n--;
+                    char* out = (char*)malloc(n + 4);
+                    size_t oi = 0;
+                    uint32_t acc = 0; int bits = 0;
+                    for (size_t i = 0; i < n; i++) {
+                        unsigned char c = (unsigned char)s[i];
+                        int v = -1;
+                        if (c >= 'A' && c <= 'Z') v = c - 'A';
+                        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+                        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+                        else if (c == '-' || c == '+') v = 62;
+                        else if (c == '_' || c == '/') v = 63;
+                        else { free(out); free(s); fatal("[Cryo Crypto] base64url_decode: invalid base64url"); return val_null(); }
+                        acc = (acc << 6) | (uint32_t)v;
+                        bits += 6;
+                        if (bits >= 8) { bits -= 8; out[oi++] = (char)((acc >> bits) & 0xFF); }
+                    }
+                    out[oi] = '\0';
+                    Value r = val_str_take(out);
+                    free(s);
+                    return r;
+                }
+                fatal("[Cryo Crypto] native crypto 120-123 requires Pyro Go/C# VM or --backend go|node|python");
+                return val_null();
+            }
     }
     fatal("unknown native builtin");
     return val_null();

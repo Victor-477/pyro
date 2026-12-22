@@ -13,9 +13,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -3043,6 +3047,18 @@ func runEntryImpl(p *Program, entryFn int, initArgs []Value, initGlobals []Value
 				sp++
 				break
 			}
+			if nid >= 120 && nid <= 125 {
+				res, errMsg := callCryptoNative(nid, args)
+				if errMsg != "" {
+					if !raise(vStr(errMsg)) {
+						abort(errMsg)
+					}
+					break
+				}
+				stack[sp] = res
+				sp++
+				break
+			}
 			stack[sp] = native(nid, args)
 			sp++
 		default:
@@ -3972,6 +3988,122 @@ func native(id int, a []Value) Value {
 	}
 	fatal(fmt.Sprintf("unknown native builtin: id=%d", id))
 	return vNull()
+}
+
+// ── Phase 26: Production Cryptography Natives (120–125) ──────
+
+func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
+	const hashLen = 32
+	numBlocks := (keyLen + hashLen - 1) / hashLen
+	dk := make([]byte, 0, numBlocks*hashLen)
+	var blk [4]byte
+	for b := 1; b <= numBlocks; b++ {
+		prf := hmac.New(sha256.New, password)
+		prf.Write(salt)
+		blk[0] = byte(b >> 24)
+		blk[1] = byte(b >> 16)
+		blk[2] = byte(b >> 8)
+		blk[3] = byte(b)
+		prf.Write(blk[:])
+		u := prf.Sum(nil)
+		t := make([]byte, len(u))
+		copy(t, u)
+		for i := 2; i <= iter; i++ {
+			prf.Reset()
+			prf.Write(u)
+			u = prf.Sum(u[:0])
+			for j := range t {
+				t[j] ^= u[j]
+			}
+		}
+		dk = append(dk, t...)
+	}
+	return dk[:keyLen]
+}
+
+func callCryptoNative(id int, a []Value) (Value, string) {
+	switch id {
+	case 120: // sha512(s) -> hex string
+		h := sha512.Sum512([]byte(a[0].String()))
+		return vStr(hex.EncodeToString(h[:])), ""
+	case 121: // pbkdf2_sha256(password, salt, iterations, dk_len) -> hex string
+		pw := []byte(a[0].String())
+		salt := []byte(a[1].String())
+		iters := int(nativeInt(a[2]))
+		dkLen := int(nativeInt(a[3]))
+		if iters < 1 || iters > 1000000 || dkLen < 1 || dkLen > 64 {
+			return vNull(), "[Cryo Crypto] pbkdf2_sha256: invalid parameters (iterations 1..1000000, dk_len 1..64)"
+		}
+		dk := pbkdf2SHA256(pw, salt, iters, dkLen)
+		return vStr(hex.EncodeToString(dk)), ""
+	case 122: // aes_gcm_encrypt(key_hex, plaintext, aad) -> "v1:<nonce>:<ct>:<tag>"
+		key, err := hex.DecodeString(strings.TrimSpace(a[0].String()))
+		if err != nil || len(key) != 32 {
+			return vNull(), "[Cryo Crypto] aes_gcm: key must be 64 hex chars (32 bytes)"
+		}
+		pt := []byte(a[1].String())
+		if len(pt) > 33554432 {
+			return vNull(), "[Cryo Security] ResourceLimit: aes_gcm_encrypt exceeds max plaintext (32MB)"
+		}
+		aad := []byte(a[2].String())
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return vNull(), "[Cryo Crypto] aes_gcm_encrypt: cipher init failed"
+		}
+		gcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return vNull(), "[Cryo Crypto] aes_gcm_encrypt: gcm init failed"
+		}
+		nonce := make([]byte, 12)
+		if _, err := rand.Read(nonce); err != nil {
+			return vNull(), "[Cryo Crypto] aes_gcm_encrypt: CSPRNG failed"
+		}
+		sealed := gcm.Seal(nil, nonce, pt, aad)
+		ct := sealed[:len(sealed)-16]
+		tag := sealed[len(sealed)-16:]
+		return vStr("v1:" + hex.EncodeToString(nonce) + ":" + hex.EncodeToString(ct) + ":" + hex.EncodeToString(tag)), ""
+	case 123: // aes_gcm_decrypt(key_hex, ciphertext, aad) -> plaintext
+		key, err := hex.DecodeString(strings.TrimSpace(a[0].String()))
+		if err != nil || len(key) != 32 {
+			return vNull(), "[Cryo Crypto] aes_gcm: key must be 64 hex chars (32 bytes)"
+		}
+		parts := strings.Split(strings.TrimSpace(a[1].String()), ":")
+		if len(parts) != 4 || parts[0] != "v1" {
+			return vNull(), "[Cryo Crypto] aes_gcm_decrypt: authentication failed"
+		}
+		nonce, e1 := hex.DecodeString(parts[1])
+		ct, e2 := hex.DecodeString(parts[2])
+		tag, e3 := hex.DecodeString(parts[3])
+		if e1 != nil || e2 != nil || e3 != nil || len(nonce) != 12 || len(tag) != 16 {
+			return vNull(), "[Cryo Crypto] aes_gcm_decrypt: authentication failed"
+		}
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return vNull(), "[Cryo Crypto] aes_gcm_decrypt: authentication failed"
+		}
+		gcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return vNull(), "[Cryo Crypto] aes_gcm_decrypt: authentication failed"
+		}
+		combined := make([]byte, len(ct)+len(tag))
+		copy(combined, ct)
+		copy(combined[len(ct):], tag)
+		pt, err := gcm.Open(nil, nonce, combined, []byte(a[2].String()))
+		if err != nil {
+			return vNull(), "[Cryo Crypto] aes_gcm_decrypt: authentication failed"
+		}
+		return vStr(string(pt)), ""
+	case 124: // base64url_encode(s) -> string
+		return vStr(base64.RawURLEncoding.EncodeToString([]byte(a[0].String()))), ""
+	case 125: // base64url_decode(s) -> string
+		raw := strings.TrimRight(strings.TrimSpace(a[0].String()), "=")
+		dec, err := base64.RawURLEncoding.DecodeString(raw)
+		if err != nil {
+			return vNull(), "[Cryo Crypto] base64url_decode: invalid base64url"
+		}
+		return vStr(string(dec)), ""
+	}
+	return vNull(), fmt.Sprintf("unknown crypto native: id=%d", id)
 }
 
 func binOp(op byte, a, b Value) (Value, string) {
