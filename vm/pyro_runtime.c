@@ -3473,7 +3473,7 @@ Value native(int id, Value* a, int argc) {
             }
         case 71: // random_token(n) -> 2*n lowercase hex chars from OS CSPRNG
             {
-                int64_t n = val_as_int(a[0]);
+                int64_t n = (a[0].kind == VAL_FLOAT ? (int64_t)a[0].as.f : a[0].as.i);
                 if (n <= 0) return val_str("", 0);
                 unsigned char* buf = (unsigned char*)malloc((size_t)n);
                 char* hex = (char*)malloc((size_t)n * 2 + 1);
@@ -3812,9 +3812,9 @@ Value native(int id, Value* a, int argc) {
                         RcArray* arr = a[1].as.arr;
                         uint32_t col = (uint32_t)a[2].as.i;
                         bool useZ = arr->length >= 9;
-                        double x0 = value_as_float(arr->items[0]), y0 = value_as_float(arr->items[1]), z0 = useZ ? value_as_float(arr->items[2]) : 0;
-                        double x1 = value_as_float(arr->items[useZ ? 3 : 2]), y1 = value_as_float(arr->items[useZ ? 4 : 3]), z1 = useZ ? value_as_float(arr->items[5]) : 0;
-                        double x2 = value_as_float(arr->items[useZ ? 6 : 4]), y2 = value_as_float(arr->items[useZ ? 7 : 5]), z2 = useZ ? value_as_float(arr->items[8]) : 0;
+                        double x0 = value_as_float(arr->data[0]), y0 = value_as_float(arr->data[1]), z0 = useZ ? value_as_float(arr->data[2]) : 0;
+                        double x1 = value_as_float(arr->data[useZ ? 3 : 2]), y1 = value_as_float(arr->data[useZ ? 4 : 3]), z1 = useZ ? value_as_float(arr->data[5]) : 0;
+                        double x2 = value_as_float(arr->data[useZ ? 6 : 4]), y2 = value_as_float(arr->data[useZ ? 7 : 5]), z2 = useZ ? value_as_float(arr->data[8]) : 0;
                         double area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
                         if (area != 0) {
                             if (area < 0) { double t; t=x1;x1=x2;x2=t; t=y1;y1=y2;y2=t; t=z1;z1=z2;z2=t; area = -area; }
@@ -3905,7 +3905,7 @@ Value native(int id, Value* a, int argc) {
                  * SHA-512/PBKDF2 require the Go/C# VM or linked crypto library. */
                 if (id == 124) {
                     static const char B64U[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-                    char* s = val_to_cstr(a[0]);
+                    char* s = value_to_string(a[0]);
                     size_t n = strlen(s);
                     char* out = (char*)malloc((n * 4) / 3 + 8);
                     size_t oi = 0, i = 0;
@@ -3921,12 +3921,13 @@ Value native(int id, Value* a, int argc) {
                         i += 3;
                     }
                     out[oi] = '\0';
-                    Value r = val_str_take(out);
+                    Value r = val_str(out, (int64_t)oi);
+                    free(out);
                     free(s);
                     return r;
                 }
                 if (id == 125) {
-                    char* s = val_to_cstr(a[0]);
+                    char* s = value_to_string(a[0]);
                     size_t n = strlen(s);
                     while (n > 0 && s[n - 1] == '=') n--;
                     char* out = (char*)malloc(n + 4);
@@ -3946,7 +3947,8 @@ Value native(int id, Value* a, int argc) {
                         if (bits >= 8) { bits -= 8; out[oi++] = (char)((acc >> bits) & 0xFF); }
                     }
                     out[oi] = '\0';
-                    Value r = val_str_take(out);
+                    Value r = val_str(out, (int64_t)oi);
+                    free(out);
                     free(s);
                     return r;
                 }

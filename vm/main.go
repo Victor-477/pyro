@@ -3684,7 +3684,9 @@ func native(id int, a []Value) Value {
 		if runtime.GOOS == "windows" {
 			cmd = exec.Command("cmd", "/C", a[0].String())
 		} else {
-			cmd = exec.Command("sh", "-c", a[0].String())
+			// Absolute, as popen() in the C VM does it: looked up through PATH,
+			// an empty PATH made every exec() return "" with no error.
+			cmd = exec.Command("/bin/sh", "-c", a[0].String())
 		}
 		outBytes, err := cmd.Output()
 		if err != nil && len(outBytes) == 0 {
