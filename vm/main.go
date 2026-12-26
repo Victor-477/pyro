@@ -3059,7 +3059,7 @@ func runEntryImpl(p *Program, entryFn int, initArgs []Value, initGlobals []Value
 				sp++
 				break
 			}
-			if nid >= 126 && nid <= 133 {
+			if nid >= 126 && nid <= 135 {
 				call := dbNative
 				if nid >= 130 {
 					call = netNative

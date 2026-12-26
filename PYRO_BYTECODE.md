@@ -132,7 +132,8 @@ and the AOT), and the self-hosted generator (`nativeId` in
 | 123 | `aes_gcm_decrypt` | 124 | `base64url_encode` | 125 | `base64url_decode` |
 | 126 | `db_open` | 127 | `db_exec` | 128 | `db_query` |
 | 129 | `db_close` | 130 | `digest_b64` | 131 | `pfx_info` |
-| 132 | `pfx_sign` | 133 | `http_request` | | |
+| 132 | `pfx_sign` | 133 | `http_request` | 134 | `http_start` |
+| 135 | `http_poll` | | | | |
 
 126–133 exist **only on the Go VM** (`vm/ext.go`); the C runtime faults with a
 message saying so. All of them throw a catchable string, except `http_request`,
@@ -148,6 +149,8 @@ which reports a failure in its result.
 | `pfx_info(path, password) -> map<string,string>` | `subject`, `issuer`, `serial`, `not_before`, `not_after` (epoch ms), `cert_b64` (DER) |
 | `pfx_sign(path, password, alg, data) -> string` | RSA PKCS#1 v1.5, in base64 |
 | `http_request(method, url, headers, body, options) -> map<string,string>` | `status` (`"0"` if it never answered), `body`, `error`. Options: `timeout_ms`, `pfx` + `pfx_password` (client certificate), `ca_pem` (extra trusted roots) |
+| `http_start(method, url, headers, body, options) -> int` | the same request in the background: a ticket, at once |
+| `http_poll(ticket) -> map<string,string>` | `{}` while it runs, then the `http_request` answer, once. Throws for an unknown or delivered ticket |
 
 Enums generate no code: each member (`Nivel_ALTO`) becomes an integer constant at
 compile time.
