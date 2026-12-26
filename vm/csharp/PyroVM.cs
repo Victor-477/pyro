@@ -868,8 +868,12 @@ public class VM {
                     var args = new Value[argc];
                     for (int i = 0; i < argc; i++) args[i] = _stack[baseIdx + i];
                     _sp = baseIdx;
-                    var res = CallNative(nid, args);
-                    _stack[_sp++] = res;
+                    try {
+                        var res = CallNative(nid, args);
+                        _stack[_sp++] = res;
+                    } catch (CryptoFaultException cfe) {
+                        if (!RaiseException(Value.FromStr(cfe.Message))) Fatal(cfe.Message);
+                    }
                     break;
                 }
 
@@ -1751,9 +1755,80 @@ public class VM {
                 catch { return Value.FromBool(false); }
             }
             case 119: { _surfs.TryRemove(a[0].I, out _); return Value.Null; }
+            case 120: { // sha512(s)
+                byte[] h = SHA512.HashData(Encoding.UTF8.GetBytes(a[0].ToString()));
+                return Value.FromStr(Convert.ToHexString(h).ToLowerInvariant());
+            }
+            case 121: { // pbkdf2_sha256(password, salt, iterations, dk_len)
+                int iters = (int)a[2].I;
+                int dkLen = (int)a[3].I;
+                if (iters < 1 || iters > 1000000 || dkLen < 1 || dkLen > 64)
+                    throw new CryptoFaultException("[Cryo Crypto] pbkdf2_sha256: invalid parameters (iterations 1..1000000, dk_len 1..64)");
+                byte[] dk = Rfc2898DeriveBytes.Pbkdf2(
+                    Encoding.UTF8.GetBytes(a[0].ToString()),
+                    Encoding.UTF8.GetBytes(a[1].ToString()),
+                    iters, HashAlgorithmName.SHA256, dkLen);
+                return Value.FromStr(Convert.ToHexString(dk).ToLowerInvariant());
+            }
+            case 122: { // aes_gcm_encrypt(key_hex, plaintext, aad)
+                byte[] key;
+                try { key = Convert.FromHexString(a[0].ToString().Trim()); }
+                catch { throw new CryptoFaultException("[Cryo Crypto] aes_gcm: key must be 64 hex chars (32 bytes)"); }
+                if (key.Length != 32) throw new CryptoFaultException("[Cryo Crypto] aes_gcm: key must be 64 hex chars (32 bytes)");
+                byte[] pt = Encoding.UTF8.GetBytes(a[1].ToString());
+                if (pt.Length > 33554432) throw new CryptoFaultException("[Cryo Security] ResourceLimit: aes_gcm_encrypt exceeds max plaintext (32MB)");
+                byte[] aad = Encoding.UTF8.GetBytes(a[2].ToString());
+                byte[] nonce = RandomNumberGenerator.GetBytes(12);
+                byte[] ct = new byte[pt.Length];
+                byte[] tag = new byte[16];
+                using (var gcm = new AesGcm(key, 16)) { gcm.Encrypt(nonce, pt, ct, tag, aad); }
+                return Value.FromStr("v1:" + Convert.ToHexString(nonce).ToLowerInvariant() + ":" +
+                    Convert.ToHexString(ct).ToLowerInvariant() + ":" + Convert.ToHexString(tag).ToLowerInvariant());
+            }
+            case 123: { // aes_gcm_decrypt(key_hex, ciphertext, aad)
+                byte[] key;
+                try { key = Convert.FromHexString(a[0].ToString().Trim()); }
+                catch { throw new CryptoFaultException("[Cryo Crypto] aes_gcm: key must be 64 hex chars (32 bytes)"); }
+                if (key.Length != 32) throw new CryptoFaultException("[Cryo Crypto] aes_gcm: key must be 64 hex chars (32 bytes)");
+                string[] parts = a[1].ToString().Trim().Split(':');
+                if (parts.Length != 4 || parts[0] != "v1")
+                    throw new CryptoFaultException("[Cryo Crypto] aes_gcm_decrypt: authentication failed");
+                try {
+                    byte[] nonce = Convert.FromHexString(parts[1]);
+                    byte[] ct = Convert.FromHexString(parts[2]);
+                    byte[] tag = Convert.FromHexString(parts[3]);
+                    if (nonce.Length != 12 || tag.Length != 16)
+                        throw new CryptoFaultException("[Cryo Crypto] aes_gcm_decrypt: authentication failed");
+                    byte[] pt = new byte[ct.Length];
+                    byte[] aad = Encoding.UTF8.GetBytes(a[2].ToString());
+                    using (var gcm = new AesGcm(key, 16)) { gcm.Decrypt(nonce, ct, tag, pt, aad); }
+                    return Value.FromStr(Encoding.UTF8.GetString(pt));
+                } catch (CryptoFaultException) { throw; }
+                catch { throw new CryptoFaultException("[Cryo Crypto] aes_gcm_decrypt: authentication failed"); }
+            }
+            case 124: { // base64url_encode(s)
+                string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(a[0].ToString()));
+                return Value.FromStr(b64.Replace('+', '-').Replace('/', '_').TrimEnd('='));
+            }
+            case 125: { // base64url_decode(s)
+                try {
+                    string s = a[0].ToString().Trim().Replace('-', '+').Replace('_', '/');
+                    int mod = s.Length % 4;
+                    if (mod == 2) s += "==";
+                    else if (mod == 3) s += "=";
+                    else if (mod == 1) throw new FormatException();
+                    return Value.FromStr(Encoding.UTF8.GetString(Convert.FromBase64String(s)));
+                } catch {
+                    throw new CryptoFaultException("[Cryo Crypto] base64url_decode: invalid base64url");
+                }
+            }
             default:
                 return Value.Null;
         }
+    }
+
+    private sealed class CryptoFaultException : Exception {
+        public CryptoFaultException(string msg) : base(msg) {}
     }
 
     private static bool HasSurrogate(string s) {
