@@ -3898,8 +3898,8 @@ Value native(int id, Value* a, int argc) {
                 return val_null();
             }
         case 126: case 127: case 128: case 129:
-        case 130: case 131: case 132: case 133:
-            pyro_fault("[Cryo] db_*, pfx_*, digest_b64 and http_request need the Go VM (cryoc bundle, not AOT C)");
+        case 130: case 131: case 132: case 133: case 134: case 135:
+            pyro_fault("[Cryo] db_*, pfx_*, digest_b64, http_request, http_start and http_poll need the Go VM (cryoc bundle, not AOT C)");
             return val_null();
         case 120: case 121: case 122: case 123: case 124: case 125:
             {

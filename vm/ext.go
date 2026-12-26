@@ -1,6 +1,6 @@
 // ext.go — natives that need more than the standard library's encodings:
 // SQLite (126–129), and what talking to a government or bank API takes:
-// digests, PKCS#12 certificates and HTTPS with a client certificate (130–133).
+// digests, PKCS#12 certificates and HTTPS with a client certificate (130–135).
 //
 // SQLite is reached through database/sql; the driver itself is linked by
 // ext_sqlite.go, so a VM built without network still compiles without it and
@@ -268,8 +268,51 @@ func netNative(id int, a []Value) (Value, string) {
 		return vStr(base64.StdEncoding.EncodeToString(sig)), ""
 	case 133: // http_request(method, url, headers, body, options) -> {status, body, error}
 		return httpRequest(a[0].String(), a[1].String(), a[2], a[3].String(), a[4]), ""
+	case 134: // http_start(method, url, headers, body, options) -> ticket
+		capNet(a[1].String(), "http_start()") // here: a goroutine cannot raise the fault
+		method, url, body := a[0].String(), a[1].String(), a[3].String()
+		headers, options := copyMap(a[2]), copyMap(a[4])
+		done := make(chan Value, 1)
+		reqMu.Lock()
+		reqNext++
+		id := reqNext
+		reqs[id] = done
+		reqMu.Unlock()
+		go func() { done <- httpRequest(method, url, headers, body, options) }()
+		return vInt(id), ""
+	case 135: // http_poll(ticket) -> the http_request answer, or {} while it runs
+		id := nativeInt(a[0])
+		reqMu.Lock()
+		defer reqMu.Unlock()
+		done := reqs[id]
+		if done == nil {
+			return vNull(), "[Cryo HTTP] http_poll: unknown or already delivered ticket"
+		}
+		select {
+		case v := <-done:
+			delete(reqs, id)
+			return v, ""
+		default:
+			return vMap(map[any]Value{}), ""
+		}
 	}
 	return vNull(), fmt.Sprintf("unknown native: id=%d", id)
+}
+
+// Requests started by http_start and not yet collected by http_poll.
+var (
+	reqMu   sync.Mutex
+	reqs    = map[int64]chan Value{}
+	reqNext int64
+)
+
+// The program may change the map while the request still reads it.
+func copyMap(v Value) Value {
+	m := make(map[any]Value, len(v.m))
+	for k, x := range v.m {
+		m[k] = x
+	}
+	return vMap(m)
 }
 
 // Never throws: a network failure is an everyday answer, not a fault.
