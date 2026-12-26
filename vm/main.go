@@ -3059,6 +3059,22 @@ func runEntryImpl(p *Program, entryFn int, initArgs []Value, initGlobals []Value
 				sp++
 				break
 			}
+			if nid >= 126 && nid <= 133 {
+				call := dbNative
+				if nid >= 130 {
+					call = netNative
+				}
+				res, errMsg := call(nid, args)
+				if errMsg != "" {
+					if !raise(vStr(errMsg)) {
+						abort(errMsg)
+					}
+					break
+				}
+				stack[sp] = res
+				sp++
+				break
+			}
 			stack[sp] = native(nid, args)
 			sp++
 		default:
