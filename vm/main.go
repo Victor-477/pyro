@@ -1818,6 +1818,7 @@ func runChildCaptured(path string, childArgs []string, forceSandbox bool) Value 
 	func() {
 		defer func() {
 			childDepth--
+			dropChildHandles()
 			progArgs = savedArgs
 			assets = savedAssets
 			dbgLines = savedDbgLines
@@ -1881,6 +1882,7 @@ func callChildCaptured(path string, fnName string, fnArgs []Value, forceSandbox 
 	func() {
 		defer func() {
 			childDepth--
+			dropChildHandles()
 			progArgs = savedArgs
 			assets = savedAssets
 			dbgLines = savedDbgLines
@@ -2067,6 +2069,7 @@ func runChildPyro(path string, childArgs []string) (rc int64) {
 	childDepth++
 	defer func() {
 		childDepth--
+		dropChildHandles()
 		progArgs = savedArgs
 		assets = savedAssets
 		dbgLines = savedDbgLines

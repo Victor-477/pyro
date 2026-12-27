@@ -2454,6 +2454,96 @@ static void _pyro_hmac_sha256_raw(const unsigned char* key, size_t klen,
     _pyro_sha256_raw(outer, 96, out);
 }
 
+static const uint64_t _PYRO_K512[80] = {
+    0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+    0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+    0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+    0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+    0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+    0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+    0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+    0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+    0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+    0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+    0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+    0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+    0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+    0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+    0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+    0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+    0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+    0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+    0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+    0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL,
+};
+#define PYRO_ROR64(x, n) (((x) >> (n)) | ((x) << (64 - (n))))
+static void _pyro_sha512_block(uint64_t st[8], const unsigned char* p) {
+    uint64_t w[80], v[8];
+    for (int i = 0; i < 16; i++) {
+        w[i] = 0;
+        for (int j = 0; j < 8; j++) w[i] = (w[i] << 8) | p[i * 8 + j];
+    }
+    for (int i = 16; i < 80; i++) {
+        uint64_t a = w[i - 15], b = w[i - 2];
+        w[i] = w[i - 16] + w[i - 7]
+             + (PYRO_ROR64(a, 1) ^ PYRO_ROR64(a, 8) ^ (a >> 7))
+             + (PYRO_ROR64(b, 19) ^ PYRO_ROR64(b, 61) ^ (b >> 6));
+    }
+    memcpy(v, st, sizeof v);
+    for (int i = 0; i < 80; i++) {
+        uint64_t t1 = v[7] + (PYRO_ROR64(v[4], 14) ^ PYRO_ROR64(v[4], 18) ^ PYRO_ROR64(v[4], 41))
+                    + ((v[4] & v[5]) ^ (~v[4] & v[6])) + _PYRO_K512[i] + w[i];
+        uint64_t t2 = (PYRO_ROR64(v[0], 28) ^ PYRO_ROR64(v[0], 34) ^ PYRO_ROR64(v[0], 39))
+                    + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+        for (int j = 7; j > 0; j--) v[j] = v[j - 1];
+        v[4] += t1;
+        v[0] = t1 + t2;
+    }
+    for (int i = 0; i < 8; i++) st[i] += v[i];
+}
+static void _pyro_sha512_raw(const unsigned char* data, size_t len, unsigned char out[64]) {
+    uint64_t st[8] = {
+        0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+        0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL};
+    unsigned char buf[256];
+    size_t i = 0;
+    while (len - i >= 128) { _pyro_sha512_block(st, data + i); i += 128; }
+    size_t rem = len - i;
+    size_t total = rem + 17 <= 128 ? 128 : 256;
+    memset(buf, 0, sizeof buf);
+    if (rem) memcpy(buf, data + i, rem);
+    buf[rem] = 0x80;
+    uint64_t bits = (uint64_t)len * 8ULL;
+    for (int j = 0; j < 8; j++) buf[total - 1 - j] = (unsigned char)(bits >> (8 * j));
+    for (size_t o = 0; o < total; o += 128) _pyro_sha512_block(st, buf + o);
+    for (int k = 0; k < 8; k++)
+        for (int j = 0; j < 8; j++) out[k * 8 + j] = (unsigned char)(st[k] >> (56 - 8 * j));
+}
+/* dklen <= 64, so at most two blocks. */
+static void _pyro_pbkdf2_sha256_raw(const unsigned char* pw, size_t pwlen,
+                                    const unsigned char* salt, size_t slen,
+                                    int64_t iters, unsigned char* dk, size_t dklen) {
+    unsigned char* first = (unsigned char*)malloc(slen + 4);
+    if (!first) fatal("pbkdf2_sha256: out of memory");
+    memcpy(first, salt, slen);
+    size_t done = 0;
+    for (uint32_t block = 1; done < dklen; block++) {
+        unsigned char u[32], next[32], t[32];
+        for (int j = 0; j < 4; j++) first[slen + j] = (unsigned char)(block >> (24 - 8 * j));
+        _pyro_hmac_sha256_raw(pw, pwlen, first, slen + 4, u);
+        memcpy(t, u, 32);
+        for (int64_t n = 1; n < iters; n++) {
+            _pyro_hmac_sha256_raw(pw, pwlen, u, 32, next);
+            memcpy(u, next, 32);
+            for (int j = 0; j < 32; j++) t[j] ^= u[j];
+        }
+        size_t take = dklen - done < 32 ? dklen - done : 32;
+        memcpy(dk + done, t, take);
+        done += take;
+    }
+    free(first);
+}
+
 Value native(int id, Value* a, int argc) {
     switch (id) {
         case 0: // sqrt
@@ -3905,8 +3995,36 @@ Value native(int id, Value* a, int argc) {
             {
                 /* Phase 26: production crypto (120=sha512, 121=pbkdf2_sha256,
                  * 122=aes_gcm_encrypt, 123=aes_gcm_decrypt, 124=base64url_encode,
-                 * 125=base64url_decode). Base64URL runs natively in C99; AES-GCM/
-                 * SHA-512/PBKDF2 require the Go/C# VM or linked crypto library. */
+                 * 125=base64url_decode). AES-GCM is refused by name here: a portable
+                 * C AES leaks its key through cache timing, so it stays with the VMs
+                 * that have a vetted library underneath. */
+                if (id == 120) {
+                    char* s = value_to_string(a[0]);
+                    unsigned char dig[64];
+                    char hex[129];
+                    _pyro_sha512_raw((const unsigned char*)s, strlen(s), dig);
+                    free(s);
+                    _pyro_hex_encode(dig, 64, hex);
+                    return val_str(hex, 128);
+                }
+                if (id == 121) {
+                    int64_t iters = a[2].kind == VAL_FLOAT ? (int64_t)a[2].as.f : a[2].as.i;
+                    int64_t dklen = a[3].kind == VAL_FLOAT ? (int64_t)a[3].as.f : a[3].as.i;
+                    if (iters < 1 || iters > 1000000 || dklen < 1 || dklen > 64) {
+                        pyro_fault("[Cryo Crypto] pbkdf2_sha256: invalid parameters (iterations 1..1000000, dk_len 1..64)");
+                        return val_null();
+                    }
+                    char* pw = value_to_string(a[0]);
+                    char* salt = value_to_string(a[1]);
+                    unsigned char dk[64];
+                    char hex[129];
+                    _pyro_pbkdf2_sha256_raw((const unsigned char*)pw, strlen(pw),
+                                            (const unsigned char*)salt, strlen(salt),
+                                            iters, dk, (size_t)dklen);
+                    free(pw); free(salt);
+                    _pyro_hex_encode(dk, (size_t)dklen, hex);
+                    return val_str(hex, dklen * 2);
+                }
                 if (id == 124) {
                     static const char B64U[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
                     char* s = value_to_string(a[0]);
@@ -3945,7 +4063,7 @@ Value native(int id, Value* a, int argc) {
                         else if (c >= '0' && c <= '9') v = c - '0' + 52;
                         else if (c == '-' || c == '+') v = 62;
                         else if (c == '_' || c == '/') v = 63;
-                        else { free(out); free(s); fatal("[Cryo Crypto] base64url_decode: invalid base64url"); return val_null(); }
+                        else { free(out); free(s); pyro_fault("[Cryo Crypto] base64url_decode: invalid base64url"); return val_null(); }
                         acc = (acc << 6) | (uint32_t)v;
                         bits += 6;
                         if (bits >= 8) { bits -= 8; out[oi++] = (char)((acc >> bits) & 0xFF); }
@@ -3956,7 +4074,7 @@ Value native(int id, Value* a, int argc) {
                     free(s);
                     return r;
                 }
-                fatal("[Cryo Crypto] native crypto 120-123 requires Pyro Go/C# VM or --backend go|node|python");
+                fatal("[Cryo Crypto] aes_gcm_encrypt/aes_gcm_decrypt requires Pyro Go/C# VM or --backend go|node|python");
                 return val_null();
             }
     }

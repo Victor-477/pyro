@@ -135,7 +135,7 @@ and the AOT), and the self-hosted generator (`nativeId` in
 | 132 | `pfx_sign` | 133 | `http_request` | 134 | `http_start` |
 | 135 | `http_poll` | | | | |
 
-126–133 exist **only on the Go VM** (`vm/ext.go`); the C runtime faults with a
+126–135 exist **only on the Go VM** (`vm/ext.go`); the C runtime faults with a
 message saying so. All of them throw a catchable string, except `http_request`,
 which reports a failure in its result.
 
@@ -151,6 +151,9 @@ which reports a failure in its result.
 | `http_request(method, url, headers, body, options) -> map<string,string>` | `status` (`"0"` if it never answered), `body`, `error`. Options: `timeout_ms`, `pfx` + `pfx_password` (client certificate), `ca_pem` (extra trusted roots) |
 | `http_start(method, url, headers, body, options) -> int` | the same request in the background: a ticket, at once |
 | `http_poll(ticket) -> map<string,string>` | `{}` while it runs, then the `http_request` answer, once. Throws for an unknown or delivered ticket |
+
+In a sandboxed program, or one with a policy, the SQL cannot name other files:
+`ATTACH` and `VACUUM` (with or without `INTO`) are refused.
 
 Enums generate no code: each member (`Nivel_ALTO`) becomes an integer constant at
 compile time.
