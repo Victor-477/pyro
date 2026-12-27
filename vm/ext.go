@@ -31,6 +31,7 @@ import (
 
 // Set by ext_sqlite.go and ext_pkcs12.go when they are part of the build.
 var sqliteDriver = ""
+var forbidAttach func(*sql.Conn) error
 var decodePFX func(data []byte, password string) (any, *x509.Certificate, []*x509.Certificate, error)
 
 // ── SQLite ──────────────────────────────────────────────────
@@ -38,8 +39,9 @@ var decodePFX func(data []byte, password string) (any, *x509.Certificate, []*x50
 // One pinned connection per handle: BEGIN/COMMIT and PRAGMAs are per
 // connection, and a pool would spread them over several.
 type dbHandle struct {
-	pool *sql.DB
-	conn *sql.Conn
+	pool  *sql.DB
+	conn  *sql.Conn
+	depth int // childDepth of the program that opened it
 }
 
 var (
@@ -49,11 +51,33 @@ var (
 )
 
 func dbGet(v Value) (*dbHandle, string) {
+	// Handles are small integers: a child program must not reach its parent's
+	// database by guessing one.
 	h := dbs[nativeInt(v)]
-	if h == nil {
+	if h == nil || h.depth != childDepth {
 		return nil, "[Cryo DB] invalid or closed database handle"
 	}
 	return h, ""
+}
+
+// Drops what a child program left behind, once childDepth is back to its parent's.
+func dropChildHandles() {
+	dbMu.Lock()
+	for id, h := range dbs {
+		if h.depth > childDepth {
+			delete(dbs, id)
+			h.conn.Close()
+			h.pool.Close()
+		}
+	}
+	dbMu.Unlock()
+	reqMu.Lock()
+	for id, r := range reqs {
+		if r.depth > childDepth {
+			delete(reqs, id)
+		}
+	}
+	reqMu.Unlock()
 }
 
 func dbParams(v Value) []any {
@@ -131,12 +155,17 @@ func dbNative(id int, a []Value) (Value, string) {
 			// Reads the header: a file that is not a database fails here.
 			_, err = conn.ExecContext(ctx, "PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; SELECT count(*) FROM sqlite_master")
 		}
+		// ATTACH and VACUUM INTO name other files inside the SQL, where capFS
+		// cannot see them.
+		if err == nil && (sandboxed || policy.active || artifact.active) {
+			err = forbidAttach(conn)
+		}
 		if err != nil {
 			pool.Close()
 			return fail("db_open", err)
 		}
 		dbNext++
-		dbs[dbNext] = &dbHandle{pool, conn}
+		dbs[dbNext] = &dbHandle{pool, conn, childDepth}
 		return vInt(dbNext), ""
 	case 127: // db_exec(db, sql, params) -> rows changed
 		h, e := dbGet(a[0])
@@ -184,9 +213,8 @@ func dbNative(id int, a []Value) (Value, string) {
 		}
 		return vArr(out), ""
 	case 129: // db_close(db) -> null
-		id := nativeInt(a[0])
-		if h := dbs[id]; h != nil {
-			delete(dbs, id)
+		if h, _ := dbGet(a[0]); h != nil {
+			delete(dbs, nativeInt(a[0]))
 			h.conn.Close()
 			if err := h.pool.Close(); err != nil {
 				return fail("db_close", err)
@@ -211,8 +239,7 @@ func hashOf(alg string, data []byte) (crypto.Hash, []byte, error) {
 	return 0, nil, fmt.Errorf("unsupported digest %q (use sha1 or sha256)", alg)
 }
 
-func loadPFX(path, password, what string) (*rsa.PrivateKey, *x509.Certificate, []*x509.Certificate, error) {
-	capFS(true, path, what)
+func loadPFX(path, password string) (*rsa.PrivateKey, *x509.Certificate, []*x509.Certificate, error) {
 	if decodePFX == nil {
 		return nil, nil, nil, errors.New("this VM was built without PKCS#12: rebuild it with network access")
 	}
@@ -240,7 +267,8 @@ func netNative(id int, a []Value) (Value, string) {
 		}
 		return vStr(base64.StdEncoding.EncodeToString(h)), ""
 	case 131: // pfx_info(path, password) -> map
-		_, c, _, err := loadPFX(a[0].String(), a[1].String(), "pfx_info()")
+		capFS(true, a[0].String(), "pfx_info()")
+		_, c, _, err := loadPFX(a[0].String(), a[1].String())
 		if err != nil {
 			return vNull(), "[Cryo Crypto] pfx_info: " + err.Error()
 		}
@@ -253,7 +281,8 @@ func netNative(id int, a []Value) (Value, string) {
 			"cert_b64":   vStr(base64.StdEncoding.EncodeToString(c.Raw)),
 		}), ""
 	case 132: // pfx_sign(path, password, alg, data) -> base64 (RSA PKCS#1 v1.5)
-		k, _, _, err := loadPFX(a[0].String(), a[1].String(), "pfx_sign()")
+		capFS(true, a[0].String(), "pfx_sign()")
+		k, _, _, err := loadPFX(a[0].String(), a[1].String())
 		if err != nil {
 			return vNull(), "[Cryo Crypto] pfx_sign: " + err.Error()
 		}
@@ -267,16 +296,17 @@ func netNative(id int, a []Value) (Value, string) {
 		}
 		return vStr(base64.StdEncoding.EncodeToString(sig)), ""
 	case 133: // http_request(method, url, headers, body, options) -> {status, body, error}
+		httpCaps(a[1].String(), a[4], "http_request()")
 		return httpRequest(a[0].String(), a[1].String(), a[2], a[3].String(), a[4]), ""
 	case 134: // http_start(method, url, headers, body, options) -> ticket
-		capNet(a[1].String(), "http_start()") // here: a goroutine cannot raise the fault
+		httpCaps(a[1].String(), a[4], "http_start()")
 		method, url, body := a[0].String(), a[1].String(), a[3].String()
 		headers, options := copyMap(a[2]), copyMap(a[4])
 		done := make(chan Value, 1)
 		reqMu.Lock()
 		reqNext++
 		id := reqNext
-		reqs[id] = done
+		reqs[id] = pendingReq{done, childDepth}
 		reqMu.Unlock()
 		go func() { done <- httpRequest(method, url, headers, body, options) }()
 		return vInt(id), ""
@@ -284,12 +314,12 @@ func netNative(id int, a []Value) (Value, string) {
 		id := nativeInt(a[0])
 		reqMu.Lock()
 		defer reqMu.Unlock()
-		done := reqs[id]
-		if done == nil {
+		r, ok := reqs[id]
+		if !ok || r.depth != childDepth {
 			return vNull(), "[Cryo HTTP] http_poll: unknown or already delivered ticket"
 		}
 		select {
-		case v := <-done:
+		case v := <-r.done:
 			delete(reqs, id)
 			return v, ""
 		default:
@@ -300,9 +330,14 @@ func netNative(id int, a []Value) (Value, string) {
 }
 
 // Requests started by http_start and not yet collected by http_poll.
+type pendingReq struct {
+	done  chan Value
+	depth int // childDepth of the program that started it
+}
+
 var (
 	reqMu   sync.Mutex
-	reqs    = map[int64]chan Value{}
+	reqs    = map[int64]pendingReq{}
 	reqNext int64
 )
 
@@ -315,6 +350,24 @@ func copyMap(v Value) Value {
 	return vMap(m)
 }
 
+func httpOpt(options Value, name string) string {
+	if v, ok := options.m[name]; ok {
+		return v.String()
+	}
+	return ""
+}
+
+// Everything a request may touch, checked before it starts: a denial ends the
+// program, which the goroutine of http_start cannot do.
+func httpCaps(url string, options Value, what string) {
+	capNet(url, what)
+	for _, name := range []string{"pfx", "ca_pem"} {
+		if p := httpOpt(options, name); p != "" {
+			capFS(true, p, what)
+		}
+	}
+}
+
 // Never throws: a network failure is an everyday answer, not a fault.
 // options: timeout_ms (15000), pfx + pfx_password (client certificate),
 // ca_pem (path of extra trusted roots, added to the system's).
@@ -322,13 +375,7 @@ func httpRequest(method, url string, headers Value, body string, options Value) 
 	answer := func(status int, body, e string) Value {
 		return vMap(map[any]Value{"status": vStr(strconv.Itoa(status)), "body": vStr(body), "error": vStr(e)})
 	}
-	opt := func(name string) string {
-		if v, ok := options.m[name]; ok {
-			return v.String()
-		}
-		return ""
-	}
-	capNet(url, "http_request()")
+	opt := func(name string) string { return httpOpt(options, name) }
 	timeout := 15 * time.Second
 	if ms, err := strconv.Atoi(opt("timeout_ms")); err == nil && ms > 0 {
 		timeout = time.Duration(ms) * time.Millisecond
@@ -337,7 +384,7 @@ func httpRequest(method, url string, headers Value, body string, options Value) 
 	// request line, by renegotiating a TLS 1.2 session.
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12, Renegotiation: tls.RenegotiateOnceAsClient}
 	if p := opt("pfx"); p != "" {
-		k, c, chain, err := loadPFX(p, opt("pfx_password"), "http_request()")
+		k, c, chain, err := loadPFX(p, opt("pfx_password"))
 		if err != nil {
 			return answer(0, "", "client certificate: "+err.Error())
 		}
@@ -350,7 +397,6 @@ func httpRequest(method, url string, headers Value, body string, options Value) 
 		cfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &cert, nil }
 	}
 	if p := opt("ca_pem"); p != "" {
-		capFS(true, p, "http_request()")
 		pem, err := os.ReadFile(p)
 		if err != nil {
 			return answer(0, "", "ca_pem: "+err.Error())
