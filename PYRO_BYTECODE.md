@@ -130,6 +130,30 @@ and the AOT), and the self-hosted generator (`nativeId` in
 | 117 | `surf_blit` | 118 | `surf_save_bmp` | 119 | `surf_free` |
 | 120 | `sha512` | 121 | `pbkdf2_sha256` | 122 | `aes_gcm_encrypt` |
 | 123 | `aes_gcm_decrypt` | 124 | `base64url_encode` | 125 | `base64url_decode` |
+| 126 | `db_open` | 127 | `db_exec` | 128 | `db_query` |
+| 129 | `db_close` | 130 | `digest_b64` | 131 | `pfx_info` |
+| 132 | `pfx_sign` | 133 | `http_request` | 134 | `http_start` |
+| 135 | `http_poll` | | | | |
+
+126–135 exist **only on the Go VM** (`vm/ext.go`); the C runtime faults with a
+message saying so. All of them throw a catchable string, except `http_request`,
+which reports a failure in its result.
+
+| Builtin | |
+|---|---|
+| `db_open(path) -> int` | SQLite file, or `":memory:"`. One connection per handle |
+| `db_exec(db, sql, params) -> int` | rows changed. `?` in the SQL, values in the array |
+| `db_query(db, sql, params) -> map<string,string>[]` | every column as text; `NULL` is `""` |
+| `db_close(db)` | |
+| `digest_b64(alg, data) -> string` | `sha1` or `sha256`, in base64 |
+| `pfx_info(path, password) -> map<string,string>` | `subject`, `issuer`, `serial`, `not_before`, `not_after` (epoch ms), `cert_b64` (DER) |
+| `pfx_sign(path, password, alg, data) -> string` | RSA PKCS#1 v1.5, in base64 |
+| `http_request(method, url, headers, body, options) -> map<string,string>` | `status` (`"0"` if it never answered), `body`, `error`. Options: `timeout_ms`, `pfx` + `pfx_password` (client certificate), `ca_pem` (extra trusted roots) |
+| `http_start(method, url, headers, body, options) -> int` | the same request in the background: a ticket, at once |
+| `http_poll(ticket) -> map<string,string>` | `{}` while it runs, then the `http_request` answer, once. Throws for an unknown or delivered ticket |
+
+In a sandboxed program, or one with a policy, the SQL cannot name other files:
+`ATTACH` and `VACUUM` (with or without `INTO`) are refused.
 
 Enums generate no code: each member (`Nivel_ALTO`) becomes an integer constant at
 compile time.

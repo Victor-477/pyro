@@ -1818,6 +1818,7 @@ func runChildCaptured(path string, childArgs []string, forceSandbox bool) Value 
 	func() {
 		defer func() {
 			childDepth--
+			dropChildHandles()
 			progArgs = savedArgs
 			assets = savedAssets
 			dbgLines = savedDbgLines
@@ -1881,6 +1882,7 @@ func callChildCaptured(path string, fnName string, fnArgs []Value, forceSandbox 
 	func() {
 		defer func() {
 			childDepth--
+			dropChildHandles()
 			progArgs = savedArgs
 			assets = savedAssets
 			dbgLines = savedDbgLines
@@ -2067,6 +2069,7 @@ func runChildPyro(path string, childArgs []string) (rc int64) {
 	childDepth++
 	defer func() {
 		childDepth--
+		dropChildHandles()
 		progArgs = savedArgs
 		assets = savedAssets
 		dbgLines = savedDbgLines
@@ -3049,6 +3052,22 @@ func runEntryImpl(p *Program, entryFn int, initArgs []Value, initGlobals []Value
 			}
 			if nid >= 120 && nid <= 125 {
 				res, errMsg := callCryptoNative(nid, args)
+				if errMsg != "" {
+					if !raise(vStr(errMsg)) {
+						abort(errMsg)
+					}
+					break
+				}
+				stack[sp] = res
+				sp++
+				break
+			}
+			if nid >= 126 && nid <= 135 {
+				call := dbNative
+				if nid >= 130 {
+					call = netNative
+				}
+				res, errMsg := call(nid, args)
 				if errMsg != "" {
 					if !raise(vStr(errMsg)) {
 						abort(errMsg)
