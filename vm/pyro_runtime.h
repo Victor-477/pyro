@@ -17,6 +17,14 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <setjmp.h>
+/* On 64-bit Windows longjmp unwinds the stack through the system's exception
+   tables, and with MinGW's optimized frames that ends in an access violation.
+   A null frame makes it a plain jump, which is all a `try` needs. */
+#if defined(__MINGW32__) && defined(__x86_64__)
+#undef setjmp
+#define setjmp(env) _setjmp((env), NULL)
+#endif
 
 // ── Opcodes ──────────────────────────────────────────────────
 #define opHALT       0x00
