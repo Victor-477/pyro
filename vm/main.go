@@ -2118,6 +2118,15 @@ func load(data []byte) *Program {
 	rd16 := func() int { v := int(binary.LittleEndian.Uint16(data[pos:])); pos += 2; return v }
 	rd32 := func() uint32 { v := binary.LittleEndian.Uint32(data[pos:]); pos += 4; return v }
 
+	// Checked before allocating: a corrupt count would otherwise reserve
+	// gigabytes, and on Windows that starves the other processes too.
+	need := func(n int, what string) {
+		if n > len(data)-pos {
+			fatal(fmt.Sprintf("malformed .pyro: %s needs %d byte(s) at offset %d, but the file has only %d left",
+				what, n, pos, len(data)-pos))
+		}
+	}
+
 	nconsts := rd16()
 	p.consts = make([]Value, nconsts)
 	for i := 0; i < nconsts; i++ {
@@ -2159,6 +2168,7 @@ func load(data []byte) *Program {
 	}
 	p.entryFn = rd16()
 	codelen := int(rd32())
+	need(codelen, "code section")
 	code := make([]byte, codelen)
 	copy(code, data[pos:pos+codelen])
 	pos += codelen
@@ -2205,6 +2215,7 @@ func load(data []byte) *Program {
 	// debug section (pc -> line), if present
 	if flags&0x02 != 0 {
 		ndbg := int(rd32())
+		need(ndbg*8, "debug section") // 2 x u32 each
 		p.dbg = make([]dbgEntry, ndbg)
 		for i := 0; i < ndbg; i++ {
 			pc := int(rd32())
