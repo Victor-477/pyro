@@ -1956,6 +1956,13 @@ public class VM {
         return JsonQuote(v.ToString());
     }
 
+    // Checked before allocating: a corrupt length would reserve gigabytes.
+    private static void NeedBytes(byte[] data, int pos, uint want, string what) {
+        if (want <= data.Length - pos) return;
+        Console.Error.WriteLine($"[Pyro VM] malformed .pyro: {what} needs {want} byte(s) at offset {pos}, but the file has only {data.Length - pos} left");
+        Environment.Exit(1);
+    }
+
     public static Program Load(byte[] data) {
         if (data == null || data.Length < 6 ||
             data[0] != 'P' || data[1] != 'Y' || data[2] != 'R' || data[3] != 'O') {
@@ -2033,6 +2040,7 @@ public class VM {
 
         uint codelen = (uint)(data[pos] | (data[pos + 1] << 8) | (data[pos + 2] << 16) | (data[pos + 3] << 24));
         pos += 4;
+        NeedBytes(data, pos, codelen, "code section");
         p.Code = new byte[codelen];
         Buffer.BlockCopy(data, pos, p.Code, 0, (int)codelen);
         pos += (int)codelen;
@@ -2068,6 +2076,7 @@ public class VM {
                 pos += (int)nl;
                 uint dl = (uint)(data[pos] | (data[pos + 1] << 8) | (data[pos + 2] << 16) | (data[pos + 3] << 24));
                 pos += 4;
+                NeedBytes(data, pos, dl, "asset");
                 byte[] blob = new byte[dl];
                 Buffer.BlockCopy(data, pos, blob, 0, (int)dl);
                 pos += (int)dl;
